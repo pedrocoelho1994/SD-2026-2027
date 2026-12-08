@@ -195,10 +195,25 @@ public class Ensaio11a {
                 throw new IllegalStateException("disco do lider nao ficou limpo: " + restam);
             }
         }
+        // Variante -Densaio.replicasTardias=true (incidente do ensaio manual): nenhuma réplica está
+        // ligada quando o líder novo arranca e só chegam depois de ESPERA_MANIFESTO_MS. O líder
+        // não pode concluir "catálogo vazio" nem apagar os chunks quando elas chegarem.
+        boolean tardias = Boolean.getBoolean("ensaio.replicasTardias");
+        if (tardias) {
+            for (String id : List.of("B", "C", "D")) {
+                procs.get(id).destroyForcibly().waitFor();
+            }
+            log("variante replicas tardias: B, C e D paradas antes do arranque do lider novo");
+        }
         Thread.sleep(1000);
         LeaderBot novo = LeaderBot.arrancarLocal(lider);
         log("novo lider: fase=" + campo(novo, "fase"));
         novo.iniciarServicos();
+        if (tardias) {
+            Thread.sleep(Wire.ESPERA_MANIFESTO_MS + 8_000);
+            log("replicas a chegar " + (Wire.ESPERA_MANIFESTO_MS + 8_000) + " ms depois do arranque");
+            for (String id : List.of("B", "C", "D")) arrancarReplica(novo, id);
+        }
         arrancarReplica(novo, "A");               // A regressa (com o manifesto antigo)
         esperar("recuperacao total terminada", 120_000, () -> {
             try { return campo(novo, "fase").toString().equals("NORMAL"); } catch (Exception e) { return false; }
@@ -220,6 +235,9 @@ public class Ensaio11a {
         mostrarEventos("RECUPERACAO", "INVENTARIO-IGNORADO", "MANIFESTO-ESCOLHIDO", "MANIFESTO-IGNORADO",
                 "MANIFESTO-REJEITADO", "RECUPERADO", "DELETE", "EXCESSO", "REMOVIDO", "REGRESSO",
                 "COPIA_PERDIDA", "ERRO", "AVISO");
+        log("chunks recuperados: " + cat2.tamanho() + "; DELETE de desconhecidos: "
+                + Files.readAllLines(lider.resolve("eventos-lider.txt")).stream()
+                        .filter(l -> l.contains(";DELETE;") && l.contains("desconhecido")).count());
         Registo r96 = novo.registar("ensaio", "arquivo", "depois da recuperacao");
         log("novo registo depois da recuperacao recebeu LSN " + r96.lsn());
 

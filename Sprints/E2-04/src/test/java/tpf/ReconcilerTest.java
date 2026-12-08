@@ -66,6 +66,10 @@ class ReconcilerTest {
         }
         @Override public void evento(String t, String d) { eventos.add(t + " " + d); }
 
+        /** Versão do manifesto anunciada no HB (por omissão 0, como uma réplica nova). */
+        final Map<String, Long> versoes = new HashMap<>();
+        @Override public long versaoManifestoDe(String r) { return versoes.getOrDefault(r, 0L); }
+
         long contar(String prefixo) {
             return eventos.stream().filter(e -> e.startsWith(prefixo)).count();
         }
@@ -310,6 +314,41 @@ class ReconcilerTest {
         assertEquals(Set.of("A", "B", "C"), catalogo.copias(c));
         assertTrue(lider.enviados.contains("tpf-r-C|POSSE?"));           // opção (c): logo
         assertEquals(c, lider.ultimoPedidoPosse().chunkId());
+    }
+
+    /** Incidente do ensaio 11a: líder com catálogo vazio (v0) e réplicas com o manifesto v22. */
+    @Test
+    void replicaComManifestoMaisRecenteNaoRecebeDelete() {
+        String c = chunkComBytes('1', "A", "B");
+        String desconhecido = "f".repeat(64);
+        lider.versoes.put("C", 22L);
+
+        assertEquals(1, rec.onInventario("C", List.of(c, desconhecido), false, true));
+
+        assertFalse(lider.enviados.contains("tpf-r-C|DELETE"));
+        assertEquals(1, lider.contar("DELETE-ADIADO C: 1 chunks"));
+        assertEquals(Set.of("A", "B", "C"), catalogo.copias(c));         // o resto aplica-se
+    }
+
+    @Test
+    void inventarioAntesDoPrimeiroHbAdiaODelete() {
+        lider.versoes.put("C", -1L);                                    // ainda sem HB
+        assertEquals(1, rec.onInventario("C", List.of("f".repeat(64)), false, true));
+        assertFalse(lider.enviados.contains("tpf-r-C|DELETE"));
+        assertEquals(1, lider.contar("DELETE-ADIADO"));
+    }
+
+    @Test
+    void replicaComManifestoIgualOuAntigoRecebeDelete() {
+        catalogo.paraManifesto();
+        catalogo.paraManifesto();                                       // líder em v2
+        lider.versoes.put("C", 2L);
+        lider.versoes.put("D", 1L);
+        assertEquals(0, rec.onInventario("C", List.of("f".repeat(64)), false, true));
+        assertEquals(0, rec.onInventario("D", List.of("e".repeat(64)), false, true));
+        assertTrue(lider.enviados.contains("tpf-r-C|DELETE"));
+        assertTrue(lider.enviados.contains("tpf-r-D|DELETE"));
+        assertEquals(0, lider.contar("DELETE-ADIADO"));
     }
 
     @Test

@@ -947,3 +947,152 @@ aqui eu só tinha corrido os testes do líder.
   própria `ReplicaIdentity`.
 
 Resultado com o Maven: líder **203/203**; réplica **27** testes (1 ignorado no Windows).
+
+## Incidente no ensaio ao vivo (3 máquinas): a recuperação total apagou os dados (08/12/2026)
+
+Ensaio 11(a) manual, via Discord e Tailscale: líder na máquina do Tiago, réplicas A e B na de um
+colega, C e D na de outro. Disco do líder apagado (ficaram `master.key` e `replicas.txt`) e líder
+reiniciado.
+
+**O que aconteceu** (eventos do líder):
+
+| Hora | Evento |
+|---|---|
+| 18:59:29 | `RECUPERACAO inicio (master.key sem catalogo.txt)` |
+| 18:59:39 | `RECUPERACAO nenhum manifesto e nenhuma replica com dados: catalogo vazio` (10 s depois) |
+| 18:59:43 | `RECUPERADO 0`, fase `NORMAL`, próximo LSN 1 |
+| 18:59:56 | B, C e D religam-se: **`DELETE` dos 5 chunks** em cada uma (`desconhecido do catalogo`) |
+| 19:00:21 | `/registar` recebe o **LSN 1** (reutilizado) |
+
+**Causa.** A recuperação só tentava de novo se uma réplica tivesse anunciado chunks durante a
+espera. Nenhuma réplica se ligou nos 10 s de `ESPERA_MANIFESTO_MS`: com o líder em baixo, o
+backoff de religação das réplicas cresce até 30 s. O líder confundiu **"ninguém respondeu"** com
+**"o sistema não tinha dados"**, passou a `NORMAL` com o catálogo vazio, e o `onInventario` fez
+exatamente o que a Etapa 7 queria evitar: apagou os dados que a recuperação devia ler. Os testes
+e o `Ensaio11a` não o apanharam porque, neles, as réplicas estão na mesma máquina e religam-se em
+menos de 10 s. Os dados desse ensaio perderam-se e o ensaio tem de ser repetido.
+
+### Decisões do Tiago
+
+Propus três correções; o Tiago escolheu duas:
+1. **Maioria antes de concluir "catálogo vazio".** Sem manifesto e sem réplicas com dados, só se
+   aceita o catálogo vazio quando uma **maioria das réplicas registadas** (`replicas.txt`; as
+   revogadas já não estão lá) respondeu. Caso contrário o líder continua à espera, com um evento
+   `RECUPERACAO sem manifesto: responderam k/N replicas, maioria m; a aguardar` a cada tentativa.
+   Sem réplicas registadas, nenhuma pode ter dados e conclui logo.
+2. **Proteção contra `DELETE` em massa.** Em `NORMAL`, um chunk desconhecido só recebe `DELETE` se
+   a réplica anunciou no `HB` uma versão do manifesto **menor ou igual** à do líder. Se for maior,
+   quem está atrasado é o líder (perdeu o catálogo), não a réplica: não se apaga nada e regista-se
+   `DELETE-ADIADO`. É uma segunda linha de defesa: teria evitado a perda mesmo com o erro da
+   janela.
+3. Rejeitada: aumentar `ESPERA_MANIFESTO_MS` para mais de 30 s. Sozinha não garante nada (uma
+   réplica pode demorar mais) e as outras duas já resolvem.
+
+### Implementação
+
+- `Recovery.recuperarTudo`: depois de cada recolha sem manifesto, se há réplicas com dados →
+  `ERRO` e nova tentativa (como antes); senão compara `replicasQueResponderam()` com
+  `replicasConhecidas() / 2 + 1`.
+- `LeaderBot`: um conjunto `responderam` recebe o id autenticado de cada `INVENTARIO` e `MANIFESTO`.
+  Só contam as réplicas que estão em `replicas.txt` (`PubSubHub.replicasRegistadas()`).
+- **Porque é que a maioria chega:** o reconciliador difunde o manifesto a todas as réplicas `VIVA`
+  a cada `MANIFESTO_MS` (30 s). Uma réplica que tenha estado ligada a um líder com dados tem um
+  manifesto. Se a maioria responde sem manifesto e sem chunks, o sistema não tinha dados.
+- `Reconciler.onInventario` recebe a versão de `Lider.versaoManifestoDe(replica)` e devolve o
+  número de `DELETE` adiados.
+- **Pormenor encontrado ao implementar:** a réplica envia o `INVENTARIO` **antes** do primeiro
+  `HB` (`ReplicaService`, ao receber `OK`). Logo, no momento do `INVENTARIO` o líder ainda não
+  sabe a versão dela. Nesse caso (versão desconhecida) o `DELETE` também fica adiado, e o
+  `LeaderBot` pede um `INVENTARIO?` a essa réplica assim que chega o primeiro `HB`. Se a versão
+  dela não for maior, os órfãos são apagados nessa altura. Não foi preciso mudar a réplica (os
+  colegas não têm de recompilar o jar).
+- O resto do `INVENTARIO` aplica-se na mesma: cópias novas são acrescentadas e `COPIA_PERDIDA` só
+  mexe no catálogo, nunca nos dados de uma réplica.
+- **Interação com a Falha 5** (aceitar o primeiro manifesto, mesmo antigo): o líder fica com uma
+  versão inferior à das réplicas, por isso estas deixam de receber `DELETE` dos chunks que o
+  manifesto antigo não conhece (`DELETE-ADIADO`). Os chunks continuam em falta no catálogo, que é o
+  efeito visível da falha; só deixa de haver apagamento.
+
+### Validação
+
+- Testes novos: `RecoveryTest.semManifestoNemMaioriaDeRespostasContinuaAEsperar` (o cenário do
+  incidente: 0, 2 e 3 de 4 réplicas, o manifesto chega à 3.ª recolha),
+  `maioriaSemManifestoNemDadosConcluiCatalogoVazio`, e em `ReconcilerTest`
+  `replicaComManifestoMaisRecenteNaoRecebeDelete`, `inventarioAntesDoPrimeiroHbAdiaODelete`,
+  `replicaComManifestoIgualOuAntigoRecebeDelete`. Total: **208/208**.
+- `Ensaio11a` com a variante nova `-Densaio.replicasTardias=true`: B, C e D param antes do
+  arranque do líder novo e só voltam 18 s depois.
+  - **Código antigo:** `catalogo vazio`, 0 chunks recuperados. Reproduz o incidente.
+  - **Código novo:** `sem manifesto: responderam 0/4 replicas, maioria 3; a aguardar`, depois
+    `RECUPERADO 1;95;95`, 8 chunks, registo seguinte com o LSN 96. `ArquivoCheck`: 0 em falta,
+    0 duráveis perdidos, 8 chunks `=R`, 0 órfãos.
+- `Ensaio11a` normal (sem a variante): continua a passar.
+
+**Para a defesa:** este é um bom exemplo de uma falha que só aparece com rede real (latência e
+backoff entre máquinas) e que os testes locais não apanhavam. A regra "na dúvida, não apagar"
+passou a valer em dois sítios: na recuperação (esperar pela maioria) e no `INVENTARIO` (não apagar
+o que uma réplica mais recente tem).
+
+### Outra correção do ensaio ao vivo: `FileSystemException` ao renomear
+
+No Windows, a mudança atómica de ficheiros (`Catalogo.moverAtomico`, usado também pelo `PubSubHub`)
+falhou com uma `FileSystemException` genérica ("being used by another process"), além da
+`AccessDeniedException` que já se repetia. Resultado: `ERRO;reconciliador desafiarPosse: Erro ao
+gravar desafios.txt`. As duas exceções passam a ser repetidas (até 20 vezes, cerca de 1,5 s), e a
+mensagem de erro inclui a classe e a mensagem da exceção.
+
+### Ensaio ao vivo repetido com a correção (08/12/2026, 3 máquinas)
+
+| Passo | Resultado |
+|---|---|
+| Falha de A (`Stop-Process -Force`, 19:32:00.118) | `SUSPEITA` +5,1 s, `MORTA` +9,1 s, 3 `REPARACAO` (a partir de `selados/`) +12,6 s |
+| Líder parado, disco apagado e líder reiniciado (19:35:23) | B, C e D religaram-se em cerca de 3 s; `MANIFESTO-ESCOLHIDO v13 de B`; `RECUPERADO;1;95;95` 14 s depois do arranque; próximo LSN 96; **nenhum `DELETE`** |
+| A religada sem token (19:40:28) | `EXCESSO 4/3` e `REMOVIDO` em 3 chunks, todos retirados de B (o desempate já observado); `POSSE` de A OK |
+| `/recuperar 1 95` | 95 registos, nada em falta, 283 ms |
+| `/registar teste` | LSN 96, selado e `DURAVEL` com 2 ACK em 125 ms |
+
+- Não houve `REGRESSO A`. O líder novo nunca viu A morrer: o estado `MORTA` estava só na memória do
+  líder antigo. As cópias de A já vinham no manifesto, por isso também não houve `INVENTARIO +A`.
+- O passo 9 (`/estado` e `/registar` durante a recuperação) não se viu, porque a recuperação foi
+  rápida. Na defesa: arrancar o líder com `-Dtpf.esperaManifesto=30000`.
+- Observação cosmética: no chunk do LSN 96 apareceu `SUBREPLICADO 1/3` entre o 1.º e o 2.º ACK,
+  enquanto a distribuição inicial ainda estava em curso.
+
+## Auditoria contra a Issue: experiências e critérios de aceitação (08/12/2026)
+
+O Tiago pediu para validar tudo contra a Issue antes de continuar. Decisão: **implementar tudo**.
+
+**Critérios de aceitação**
+
+| # | Critério | Código e testes | Ensaio | Estado |
+|---|---|---|---|---|
+| 1 | `SUSPEITA` não repara; `MORTA` repara até R | `copiaEmReplicaMortaNaoContaESuspeitaConta` | `MORTA` sim (11(a)); `SUSPEITA` nunca ensaiada (falta `kill -STOP` no Windows) | parcial |
+| 2 | `selados/` ou `FETCH` verificado | `semBytesLocaisFazFetchEVerificaHashAntes`, `bytesLocaisCorrompidosSaoDetetadosEVaiPorFetch` | só o caminho `selados/` | parcial |
+| 3 | Regresso → `INVENTARIO`, excesso nas de menos espaço, desconhecidos apagados | testes do `onInventario` e `removerExcesso` | 11(a) | feito |
+| 4 | `.bin` alterado detetado e reposto | `posseCertaOkErradaRetiraCopia` | 11(f) por fazer | parcial |
+| 5 | Réplica guarda só o manifesto mais alto, atómico, versão no `HB` | código feito; **sem testes na réplica** para `MANIFESTO`, `FETCH`, `DELETE`, `POSSE?` | indireto (`HB` com a versão) | parcial |
+| 6 | `/recuperar` exato, só réplicas, contorna cópia corrompida | `RecoveryTest` | ao vivo: 95 registos | feito |
+| 7 | Hash antes de decifrar (chunks e manifestos) | `ChunkCrypto.open` passo 1; `textoCifradoAlteradoFalhaNoHash` | — | feito |
+| 8 | Recuperação total com `RECUPERADO` e LSN seguinte | `RecoveryTest` | automático e ao vivo | feito |
+| 9 | Manifesto antigo ignorado; Falha 5 visível | `escolheAVersaoMaisAltaQueAutentica...` | Falha 5 nunca ensaiada | parcial |
+| 10 | `/config r` converge | `excessoIgnoraChunkPendenteEConvergeParaNovoR` | 11(d) por fazer | parcial |
+| 11 | `ArquivoCheck` com 6 secções, 0 perdidos, 0 em claro | `ArquivoCheckTest` | automático: sim; ao vivo: faltam as pastas das réplicas | feito |
+| 12 | Experiências 1–8 e tabelas da secção 13 | — | só 11(a) | **por fazer** |
+
+**Experiências**
+
+| # | Experiência | Estado |
+|---|---|---|
+| 1 | 11(a) Figura 4 | feito (automático e ao vivo); diferença documentada: os LSN 91–95 recuperam-se porque o líder só morre depois do manifesto que os inclui |
+| 2 | 11(b) colocação, α = 0, 1, 2 | por fazer |
+| 3 | 11(c) falha de réplica durante rajada, 3 vezes | por fazer |
+| 4 | 11(d) `/config r` 2, 4, 3 e réplica E | por fazer |
+| 5 | 11(e) falha do líder durante rajada | por fazer |
+| 6 | 11(e) variante, `manifesto.bin` antigo | parcial (A regressa com o antigo no automático; a troca do ficheiro não foi feita) |
+| 7 | 11(f) adulteração em B, C e D | por fazer |
+| 8 | Falhas 1–6 | ganchos 4 e 5 no código, nunca ensaiados; 1, 2, 3 e 6 por implementar |
+
+**README:** continua o da E2-03, exceto a secção Concorrência. Falta: título e Issue, parâmetros e
+mensagens novas, formato do manifesto, justificação de `MANIFESTO_MS`, quantificação da janela de
+durabilidade, comandos `/config` e `/recuperar`, tabelas da secção 13 e as 10 perguntas de reflexão
+da E2-04.

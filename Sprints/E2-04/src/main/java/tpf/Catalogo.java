@@ -872,7 +872,8 @@ public final class Catalogo {
      */
     /**
      * Rename atómico. No Windows, o rename por cima de um ficheiro que outro processo (antivírus,
-     * indexador) tenha aberto por instantes falha com AccessDeniedException. Repete-se algumas
+     * indexador) tenha aberto por instantes falha com AccessDeniedException ou com
+     * FileSystemException ("being used by another process"). Repete-se algumas
      * vezes (até ~1,5 s). Não muda a garantia: ou o destino fica com o conteúdo novo completo,
      * ou com o antigo.
      */
@@ -884,8 +885,13 @@ public final class Catalogo {
                         StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);
                 return;
-            } catch (java.nio.file.AccessDeniedException e) {
-                if (tentativa >= 20) {
+            } catch (java.nio.file.FileSystemException e) {
+                // AccessDeniedException ou FileSystemException genérica ("ficheiro em uso por
+                // outro processo", ERROR_SHARING_VIOLATION). As outras subclasses (por exemplo,
+                // NoSuchFileException) não são temporárias: não se repetem.
+                boolean temporaria = e instanceof java.nio.file.AccessDeniedException
+                        || e.getClass() == java.nio.file.FileSystemException.class;
+                if (!temporaria || tentativa >= 20) {
                     throw e;
                 }
                 try {
@@ -922,7 +928,7 @@ public final class Catalogo {
             }
         } catch (IOException e) {
             throw new UncheckedIOException("Erro ao gravar " + destino.getFileName()
-                    + " (" + e.getClass().getSimpleName() + ")", e);
+                    + " (" + e.getClass().getSimpleName() + ": " + e.getMessage() + ")", e);
         } finally {
             if (temporario != null) {
                 try {

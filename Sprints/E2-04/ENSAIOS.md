@@ -26,6 +26,16 @@ Os dados gerados não vão para o Git: `dados-*`, `master.key`, `replicas.txt`, 
 mvn test-compile exec:java -Dexec.classpathScope=test -Dexec.mainClass=tpf.Ensaio11a -Dtpf.CHUNK_MAX_BYTES=8192
 ```
 
+Variante `-Densaio.replicasTardias=true`: B, C e D param antes do arranque do líder novo e só
+voltam 18 s depois (o que aconteceu no ensaio ao vivo, com o backoff de religação). O líder novo
+tem de esperar pela maioria e recuperar tudo, sem `DELETE` de desconhecidos. Numa pasta com
+espaços no caminho, passar o jar da réplica como caminho relativo à pasta das réplicas, porque o
+`exec.args` divide nos espaços:
+
+```bash
+mvn test-compile exec:java -Dexec.classpathScope=test -Dexec.mainClass=tpf.Ensaio11a -Dtpf.CHUNK_MAX_BYTES=8192 -Densaio.replicasTardias=true "-Dexec.args=ensaios-saida/11a ../../../tpf-replica/target/tpf-replica-1.0-SNAPSHOT.jar"
+```
+
 O ensaio dura cerca de 1 minuto. O líder corre no mesmo processo e as réplicas A–D são processos
 separados. A falha de A é abrupta, equivalente a `kill -9`. Passos:
 
@@ -125,9 +135,9 @@ Get-Content dados-lider\eventos-lider.txt -Wait -Tail 20
 | 6 | **Falhar o líder**: `Ctrl+C` no terminal 1 | As réplicas ficam a tentar religar (backoff) |
 | 6b | **Só depois de o líder ter terminado**, copiar os eventos dele para fora da pasta (ver 3.7) | |
 | 7 | **Apagar o disco do líder**, exceto `master.key` e `replicas.txt` (ver 3.6) | |
-| 8 | Arrancar o líder com o mesmo comando de 3.1 | `RECUPERACAO;inicio`, `INVENTARIO-IGNORADO`, `MANIFESTO-ESCOLHIDO`, `RECUPERADO;1;95;95` |
+| 8 | Arrancar o líder com o mesmo comando de 3.1 | `RECUPERACAO;inicio`, `INVENTARIO-IGNORADO`, `MANIFESTO-ESCOLHIDO`, `RECUPERADO;1;95;95`. As réplicas noutras máquinas podem demorar até 30 s a religar (backoff): `RECUPERACAO;sem manifesto: responderam k/4 ... a aguardar` é normal e repete-se até chegarem |
 | 9 | Durante a recuperação: `/estado` e `/registar` | `/estado` mostra `⏳ RECUPERANDO`; `/registar` é recusado |
-| 10 | Religar A **sem token** | `MANIFESTO-IGNORADO v<antiga> de A (antigo)` (se A ligar durante a recolha) ou `REGRESSO A`; depois `EXCESSO 4/3` e `REMOVIDO` |
+| 10 | Religar A **sem token** | Se A ligar durante a recolha: `MANIFESTO-IGNORADO v<antiga> de A (antigo)`. Depois: `EXCESSO 4/3` e `REMOVIDO` nos chunks reparados. Não há `REGRESSO`: o líder novo nunca viu A morrer (o estado MORTA está em memória). As cópias de A já vinham no manifesto, por isso também não há `INVENTARIO +A` |
 | 11 | `/recuperar 1 95` | 95 registos lidos **só das réplicas**, ordenados por LSN |
 | 12 | `/registar teste` | Recebe o LSN 96 |
 | 13 | Executar o `ArquivoCheck` (ver secção 5) | 0 registos duráveis perdidos, todos os chunks com `=R`, 0 ficheiros com texto em claro |
@@ -183,7 +193,20 @@ find dados-lider -mindepth 1 ! -name master.key ! -name replicas.txt -delete
 Windows (PowerShell):
 
 ```powershell
-Get-ChildItem dados-lider -Recurse | Where-Object { $_.Name -notin 'master.key','replicas.txt' } | Remove-Item -Recurse -Force
+Remove-Item dados-lider\catalogo.txt, dados-lider\registos.log, dados-lider\eventos-lider.txt, dados-lider\manifesto.bin, dados-lider\desafios.txt -Force -ErrorAction SilentlyContinue
+Remove-Item dados-lider\selados -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+Os ficheiros a apagar estão todos nomeados, por isso este comando não consegue apagar a
+`master.key` nem o `replicas.txt`. **Não usar comandos que apaguem a pasta inteira.** Num ensaio
+de 08/12/2026, a pasta `dados-lider` foi apagada toda, com a `master.key`. Os dados nas réplicas
+ficaram ilegíveis para sempre e o ensaio teve de recomeçar do zero.
+
+**Antes do ensaio**, depois de as réplicas estarem registadas, fazer uma cópia de segurança da
+chave e das identidades:
+
+```powershell
+Copy-Item dados-lider\master.key, dados-lider\replicas.txt ensaios-saida\backup-lider\
 ```
 
 Deve ficar apenas `dados-lider/master.key` e `dados-lider/replicas.txt`. **Confirmar com

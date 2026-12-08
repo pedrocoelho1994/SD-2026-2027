@@ -755,6 +755,13 @@ public class PubSubHub extends WebSocketServer {
     // REVOGAÇÃO DE IDENTIDADES
     // =========================================================
 
+    // E2-04: identidades registadas (replicas.txt). As revogadas já foram retiradas.
+    public Set<String> replicasRegistadas() {
+        synchronized (lock) {
+            return Set.copyOf(replicas.keySet());
+        }
+    }
+
     // Revogar a identidade de uma réplica
     public boolean removerReplica(String id)
             throws IOException {

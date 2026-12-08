@@ -176,6 +176,12 @@ public final class Recovery {
         /** Alguma réplica anunciou chunks (num INVENTARIO ignorado durante a recolha)? */
         boolean replicasComDados();
 
+        /** Réplicas registadas em replicas.txt (as revogadas já não estão lá). */
+        int replicasConhecidas();
+
+        /** Réplicas registadas que já responderam (INVENTARIO ou MANIFESTO) desde o arranque. */
+        int replicasQueResponderam();
+
         /** O catálogo já foi reconstruído: os INVENTARIO passam a ser aplicados. */
         void catalogoReconstruido();
 
@@ -210,14 +216,26 @@ public final class Recovery {
             if (texto != null) {
                 break;
             }
-            if (!t.replicasComDados()) {
-                // Nenhum manifesto e nenhuma réplica com chunks: o sistema não tinha dados.
-                t.evento("RECUPERACAO", "nenhum manifesto e nenhuma replica com dados: catalogo vazio");
+            if (t.replicasComDados()) {
+                // Há réplicas com dados mas nenhum manifesto válido chegou: NÃO avançar com um
+                // catálogo vazio (os INVENTARIO seguintes apagariam tudo). Tentar de novo.
+                t.evento("ERRO", "nenhum manifesto valido recebido; nova tentativa");
+                continue;
+            }
+            // Decisão do Tiago (incidente do ensaio 11a): "ninguém respondeu" não é o mesmo que
+            // "o sistema não tinha dados". Só se conclui catálogo vazio quando uma MAIORIA das
+            // réplicas registadas já respondeu sem manifesto e sem chunks. Sem réplicas
+            // registadas, nenhuma pode ter dados.
+            int conhecidas = t.replicasConhecidas();
+            int responderam = t.replicasQueResponderam();
+            int maioria = conhecidas / 2 + 1;
+            if (conhecidas == 0 || responderam >= maioria) {
+                t.evento("RECUPERACAO", "nenhum manifesto e nenhuma replica com dados ("
+                        + responderam + "/" + conhecidas + " responderam): catalogo vazio");
                 break;
             }
-            // Há réplicas com dados mas nenhum manifesto válido chegou: NÃO avançar com um
-            // catálogo vazio (os INVENTARIO seguintes apagariam tudo). Tentar de novo.
-            t.evento("ERRO", "nenhum manifesto valido recebido; nova tentativa");
+            t.evento("RECUPERACAO", "sem manifesto: responderam " + responderam + "/" + conhecidas
+                    + " replicas, maioria " + maioria + "; a aguardar");
         }
 
         // 4. Reconstruir o catálogo e incorporar o que mudou depois dessa versão.

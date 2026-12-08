@@ -49,13 +49,21 @@ class RecoveryTest {
         List<Registo> reescritos;
         long ultimo = -1;
 
+        int conhecidas;                                     // 0: nenhuma réplica registada
+        int responderam;
+        // Quantas réplicas já responderam no fim de cada recolha (ligam-se aos poucos).
+        final java.util.ArrayDeque<Integer> respostasPorRecolha = new java.util.ArrayDeque<>();
+
         @Override
         public List<Recovery.ManifestoRecebido> recolherManifestos(long esperaMs) {
             recolhas++;
+            if (!respostasPorRecolha.isEmpty()) responderam = respostasPorRecolha.poll();
             return rondasManifesto.isEmpty() ? List.of() : rondasManifesto.poll();
         }
 
         @Override public boolean replicasComDados() { return comDados; }
+        @Override public int replicasConhecidas() { return conhecidas; }
+        @Override public int replicasQueResponderam() { return responderam; }
         @Override public void catalogoReconstruido() { reconstruido = true; }
         @Override public void pedirInventarios() { inventariosPedidos = true; }
         @Override public void guardarChunk(Recovery.ChunkObtido c) { guardados.add(c.dados().chunkId()); }
@@ -338,6 +346,41 @@ class RecoveryTest {
         assertEquals(0, catalogo.tamanho());
         assertEquals(List.of(), fonte.reescritos);
         assertEquals(1, fonte.contar("RECUPERADO 0;0;0"));
+    }
+
+    /**
+     * Incidente do ensaio 11a: 4 réplicas registadas, nenhuma ligada nos primeiros 10 s
+     * (backoff de religação até 30 s). Não se pode concluir "catálogo vazio": espera-se.
+     */
+    @Test
+    void semManifestoNemMaioriaDeRespostasContinuaAEsperar() throws Exception {
+        Wire.Manifesto[] v = cenarioFigura4();
+        fonte.conhecidas = 4;
+        fonte.respostasPorRecolha.addAll(List.of(0, 2, 3));        // 2/4 ainda não é maioria
+        fonte.rondasManifesto.add(List.of());
+        fonte.rondasManifesto.add(List.of());
+        fonte.rondasManifesto.add(List.of(new Recovery.ManifestoRecebido("B", v[1])));
+
+        Recovery.ResultadoTotal r = rec.recuperarTudo(fonte);
+
+        assertEquals(2, r.versaoManifesto());
+        assertEquals(3, fonte.recolhas);
+        assertEquals(2, fonte.contar("RECUPERACAO sem manifesto"));
+        assertEquals(0, fonte.contar("RECUPERACAO nenhum manifesto"));
+        assertEquals(2, catalogo.tamanho());
+    }
+
+    @Test
+    void maioriaSemManifestoNemDadosConcluiCatalogoVazio() {
+        fonte.conhecidas = 4;
+        fonte.respostasPorRecolha.addAll(List.of(1, 3));            // 3/4: maioria
+
+        Recovery.ResultadoTotal r = rec.recuperarTudo(fonte);
+
+        assertEquals(0, r.versaoManifesto());
+        assertEquals(2, fonte.recolhas);
+        assertEquals(1, fonte.contar("RECUPERACAO sem manifesto: responderam 1/4 replicas, maioria 3"));
+        assertEquals(1, fonte.contar("RECUPERACAO nenhum manifesto e nenhuma replica com dados (3/4"));
     }
 
     @Test

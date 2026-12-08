@@ -63,6 +63,9 @@ public final class Reconciler {
         void enviar(String topico, String mensagem);
 
         void evento(String tipo, String detalhe);
+
+        /** Versão do manifesto que a réplica anunciou no último HB; -1 se ainda não enviou HB. */
+        long versaoManifestoDe(String replica);
     }
 
     private final Catalogo catalogo;
@@ -418,16 +421,28 @@ public final class Reconciler {
      *   porVerificar e é desafiada assim que houver.
      * - Cópia registada no catálogo mas ausente do inventário: retirada (a réplica perdeu-a;
      *   "o INVENTARIO é a fonte que diz o que a réplica tem"). A reparação trata do resto.
+     * Proteção contra DELETE em massa (decisão do Tiago, incidente do ensaio 11a): um chunk
+     * desconhecido só é apagado se a réplica anunciou no HB uma versão do manifesto que o
+     * líder já tem (<= a sua). Versão mais alta: quem está atrasado é o líder (perdeu o
+     * catálogo), não a réplica. Versão desconhecida (INVENTARIO antes do primeiro HB): espera.
      * @param estavaMorta a réplica estava MORTA antes desta ligação (regista REGRESSO)
+     * @return número de DELETE adiados por esta proteção
      */
-    public void onInventario(String replica, List<String> chunkIds, boolean estavaMorta,
+    public int onInventario(String replica, List<String> chunkIds, boolean estavaMorta,
             boolean removerPerdidas) {
         if (estavaMorta) {
             lider.evento("REGRESSO", replica);
         }
         Set<String> tem = new HashSet<>(chunkIds);
+        long versaoReplica = lider.versaoManifestoDe(replica);
+        long versaoLider = catalogo.versaoManifesto();
+        int adiados = 0;
         for (String chunkId : tem) {
             if (!catalogo.existe(chunkId)) {
+                if (versaoReplica < 0 || versaoReplica > versaoLider) {
+                    adiados++;
+                    continue;
+                }
                 lider.enviar(Wire.topicoReplica(replica), new Wire.Delete(chunkId).encode());
                 lider.evento("DELETE", chunkId + " " + replica + " (desconhecido do catalogo)");
             } else if (catalogo.adicionarReplica(chunkId, replica)) {
@@ -437,11 +452,19 @@ public final class Reconciler {
                 }
             }
         }
+        if (adiados > 0) {
+            lider.evento("DELETE-ADIADO", replica + ": " + adiados
+                    + " chunks desconhecidos nao apagados ("
+                    + (versaoReplica < 0 ? "versao do manifesto ainda desconhecida; novo INVENTARIO apos o HB"
+                            : "replica tem manifesto v" + versaoReplica + " > v" + versaoLider
+                                    + " do lider: o lider esta atrasado")
+                    + ")");
+        }
         // Decisão do Tiago: só em estado normal (durante a recuperação total não se retira nada).
         // O inventário é sempre completo: é uma só mensagem, com n verificado no decode, e a
         // réplica constrói-o sob o lock dos dados ou não o envia (erro de leitura -> nada).
         if (!removerPerdidas) {
-            return;
+            return adiados;
         }
         long agora = System.currentTimeMillis();
         confirmadasEm.values().removeIf(t -> agora - t >= Wire.COPIA_RECENTE_MS);
@@ -460,6 +483,7 @@ public final class Reconciler {
                 lider.evento("COPIA_PERDIDA", info.chunkId() + " " + replica);
             }
         }
+        return adiados;
     }
 
     /** O líder confirmou (ACK) a cópia de chunkId em replica. Chamado com o monitor do líder. */

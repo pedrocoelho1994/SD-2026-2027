@@ -85,6 +85,11 @@ public class LeaderBot extends ListenerAdapter {
     private volatile Fase fase = Fase.NORMAL;
     private volatile boolean aRecolherManifestos;
     private volatile boolean replicasComDados;
+    // Réplicas que já responderam (INVENTARIO ou MANIFESTO) desde o arranque: maioria na recuperação.
+    private final Set<String> responderam = ConcurrentHashMap.newKeySet();
+    // Réplicas cujo INVENTARIO chegou antes do primeiro HB (versão do manifesto desconhecida) e
+    // que tinham chunks desconhecidos: pede-se novo INVENTARIO quando o HB chegar.
+    private final Set<String> inventarioRepetir = ConcurrentHashMap.newKeySet();
     private final java.util.List<Recovery.ManifestoRecebido> manifestosRecebidos =
             java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     private static final Set<String> COMANDOS_ESCRITA = Set.of("registar", "rajada", "config", "recuperar");
@@ -255,6 +260,7 @@ public class LeaderBot extends ListenerAdapter {
             if (revogadas.contains(id)) return;
             // E2-04: a resposta MANIFESTO não tem campo <replica>; usa-se o id autenticado da ligação.
             if (p[0].equals("MANIFESTO")) {
+                responderam.add(id);
                 if (aRecolherManifestos) {
                     manifestosRecebidos.add(new Recovery.ManifestoRecebido(id, Wire.Manifesto.decode(mensagem)));
                 }
@@ -270,7 +276,13 @@ public class LeaderBot extends ListenerAdapter {
                     if (p.length != 4 && p.length != 5) return;
                     var anterior = registry.obter(id);
                     registry.registar(id, Long.parseLong(p[3]), Long.parseLong(p[2]));
-                    if (p.length == 5) versoesManifesto.put(id, Long.parseLong(p[4]));
+                    if (p.length == 5 && versoesManifesto.put(id, Long.parseLong(p[4])) == null
+                            && inventarioRepetir.remove(id)) {
+                        // Primeiro HB desta réplica: já se sabe a versão do manifesto dela, por
+                        // isso pede-se de novo o INVENTARIO que ficou com DELETE adiados.
+                        pubSubHub.publish(Wire.topicoReplica(id),
+                                new Wire.PedidoInventario(java.util.UUID.randomUUID().toString()).encode());
+                    }
                     long agora = System.currentTimeMillis();
                     heartbeatMonitors.computeIfAbsent(id, k -> new HeartbeatMonitor(agora)).onHeartbeat(agora);
                     if (anterior.isPresent() && anterior.get().estado() != Registry.Estado.VIVA)
@@ -307,6 +319,7 @@ public class LeaderBot extends ListenerAdapter {
                 case "INVENTARIO" -> {
                     // E2-04: INVENTARIO;<replica>;<pedido>;<n>;<ids>
                     var inv = Wire.Inventario.decode(mensagem);
+                    responderam.add(id);
                     if (fase == Fase.AGUARDA_MANIFESTO) {
                         // Catálogo ainda vazio: aplicar este INVENTARIO apagaria tudo.
                         if (!inv.chunkIds().isEmpty()) replicasComDados = true;
@@ -318,7 +331,9 @@ public class LeaderBot extends ListenerAdapter {
                         return;
                     }
                     // COPIA_PERDIDA só em estado normal (decisão do Tiago).
-                    reconciler.onInventario(id, inv.chunkIds(), mortas.remove(id), fase == Fase.NORMAL);
+                    int adiados = reconciler.onInventario(id, inv.chunkIds(), mortas.remove(id),
+                            fase == Fase.NORMAL);
+                    if (adiados > 0 && !versoesManifesto.containsKey(id)) inventarioRepetir.add(id);
                 }
                 case "POSSE" -> reconciler.onPosse(id, Wire.Posse.decode(mensagem));
                 default -> { }
@@ -409,6 +424,22 @@ public class LeaderBot extends ListenerAdapter {
         @Override
         public boolean replicasComDados() {
             return replicasComDados;
+        }
+
+        @Override
+        public int replicasConhecidas() {
+            return pubSubHub.replicasRegistadas().size();
+        }
+
+        @Override
+        public int replicasQueResponderam() {
+            Set<String> registadas = pubSubHub.replicasRegistadas();
+            return (int) responderam.stream().filter(registadas::contains).count();
+        }
+
+        @Override
+        public long versaoManifestoDe(String replica) {
+            return versoesManifesto.getOrDefault(replica, -1L);
         }
 
         @Override
