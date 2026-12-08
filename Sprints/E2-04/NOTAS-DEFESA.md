@@ -140,7 +140,7 @@ dados autenticados**.
 **Implementação** (`Catalogo`):
 
 ```
-TPF-MANIFESTO;1;<versao>;<R>;<proximoLsn>;<nLinhas>
+TPF-CATALOGO;1;<versao>;<R>;<proximoLsn>;<nLinhas>
 <chunkId>;<lsnDe>;<lsnAte>;<tamanho>;<replicas>;<estado>      ← linhas iguais às do catalogo.txt
 ...
 ```
@@ -1096,3 +1096,136 @@ O Tiago pediu para validar tudo contra a Issue antes de continuar. Decisão: **i
 mensagens novas, formato do manifesto, justificação de `MANIFESTO_MS`, quantificação da janela de
 durabilidade, comandos `/config` e `/recuperar`, tabelas da secção 13 e as 10 perguntas de reflexão
 da E2-04.
+
+**Decisões do Tiago para fechar o que falta (08/12/2026):**
+- **Falha 1:** o `ArquivoCheck` deteta a sobreposição somando, por réplica, os bytes que o catálogo
+  lhe atribuiu (incluindo os chunks que ela recusou) e comparando com a quota, e conta os eventos
+  `QUOTA` (STORE recusados) em `eventos-<replica>.txt`. A réplica já recusa um STORE acima da quota,
+  por isso os ficheiros nunca a ultrapassam: o que se mostra é que o líder prometeu mais espaço do
+  que havia.
+- **`kill -STOP` no Windows:** script PowerShell que chama `NtSuspendProcess`/`NtResumeProcess`
+  (congela o processo como o `kill -STOP`, sem instalar nada).
+- **Experiências:** um programa automático por experiência (como o `Ensaio11a`), repetível e com
+  medições; a demonstração ao vivo na defesa fica com o 11(a), já feito.
+- Commit da correção da recuperação feito antes de começar (`3d5c76e`).
+
+### O que o Épico 2 (issue #19, secções 4.4–4.5) acrescenta à Issue E2-04
+
+Ler com `gh issue view 19 -R cunhaestgv/SD-2026-2027`. Pontos que mudam o que estava feito ou planeado:
+- **11(a):** "injete mais 5 registos e **termine o líder antes de `SELAGEM_MS`**" e "confirme ... a
+  **perda dos últimos 5 registos**". O nosso ensaio esperava pela selagem e pelo manifesto, por isso
+  recuperava 1–95. Tem de ser refeito: matar o líder logo a seguir aos 5 registos.
+- **11(b):** ocupação de cada réplica **a cada 10 s**, até ao primeiro `SUBREPLICADO`.
+- **11(c):** voltar a arrancar a réplica **60 s depois** de R estar reposto; 3 vezes, réplicas diferentes.
+- **11(f):** com os processos a correr: 1 byte alterado em B, conteúdo de dois `.bin` trocado em C,
+  três `.bin` apagados em D; depois **`/recuperar` de todo o intervalo e esperar 3 minutos**. (A
+  Issue E2-04 diz "recuperação total".)
+- **Secção 12:** tabela das falhas com as colunas "Lado onde surgiu | Detetada por `ArquivoCheck`? |
+  O que permitiu concluir".
+- **Secção 13:** duas tabelas. Métricas (11(a)–(d)): tempo de um registo até `DURAVEL` (médio/máximo),
+  volume até ao 1.º `SUBREPLICADO` por α, desvio-padrão no fim de 11(b) por α, início e duração da
+  reparação, convergência de `/config r` 2/4/3, parte dos chunks novos em E, chunks com cópias ≠ R,
+  texto em claro. Cenários (11(c), 11(e), 11(f)): escritas aceites durante a falha, menor número de
+  cópias, registos perdidos, quem detetou e quando, reposição sem intervenção.
+- **Secção 14:** 7 perguntas de reflexão (colocação, fator de replicação, zero-knowledge, catálogo e
+  manifesto, integridade, líder único, limites), além das 10 da Issue E2-04. Uma delas pergunta
+  "por que razão `ArquivoCheck` não detetou o nonce fixo".
+
+**Decisões do Tiago sobre o Épico (08/12/2026):**
+- **Nonce fixo (Falha 6):** a verificação de nonces repetidos fica no `ArquivoCheck`, mas **desligada
+  por omissão** (opção `--cabecalhos`). As 6 secções especificadas não a fazem, o que responde à
+  pergunta da secção 14 tal como está; na defesa mostra-se que, com a opção, a falha é visível.
+- **11(f):** as duas coisas, por ordem: `/recuperar` de todo o intervalo e 3 minutos com tudo a
+  correr (Épico) e depois uma recuperação total (Issue).
+- **11(e) e o novo 11(a):** o líder corre num **processo próprio**, sem Discord, controlado por
+  comandos no stdin, para ser terminado com `destroyForcibly` (equivalente a `kill -9`).
+
+## Experiências automáticas: resultados e correções (08/12/2026)
+
+Corridas com `tpf.Experiencias` (secção 4 do ENSAIOS). Os valores estão no README, nas tabelas 12
+e 13. As pastas estão em `ensaios-saida/exp-*`, fora do Git.
+
+**Correções às próprias experiências**, encontradas ao rever os resultados:
+
+- `suspeita` não arrancava: o `master.key` antigo é só de leitura (o `ChunkCrypto` grava-o
+  assim), e a limpeza da pasta falhava. A limpeza passou a tirar o atributo antes de apagar.
+- `falha1` com as quotas do 11(b) não mostrava sobreposição. Com a margem de 64 KiB, seria
+  preciso prometer mais de 8 chunks à mesma réplica entre dois `HB` (2 s).
+  - Passou a usar quotas de 24 KiB e `MARGEM_BYTES` = 0, mais `falha1-base` nas mesmas condições
+    sem a falha.
+  - Resultado: com a falha, picos de 100–200 % da quota e 7 `STORE` recusados. Sem ela, 50–67 %
+    e 0 recusas.
+  - **Para a defesa:** a margem esconde a Falha 1, mas não a corrige.
+- "Menor número de cópias" em 11(c) dava 0 e depois 1. O problema era contar chunks acabados de
+  selar, com 0 ou 1 `ACK` durante alguns milissegundos. Agora só conta chunks com pelo menos
+  W_MIN cópias: dá 2 (R − 1) nas três falhas.
+- "Início da reparação" em 11(c) apanhava uma reparação anterior a `MORTA`, vinda de um
+  `POSSE_FALHOU` (ver abaixo). Passou a contar como o `ArquivoCheck`, só depois de `MORTA`.
+- 11(f), fase 2: a recuperação total corria depois de a fase 1 já ter reparado tudo, por isso não
+  havia nada para detetar. Agora a fase 2 faz 6 alterações novas, noutros chunks, e mata o líder
+  logo a seguir. As 6 deram `COPIA_PERDIDA` 14,9 s depois do arranque do líder novo.
+- 11(d): E recebeu 2/7 dos chunks novos numa corrida (esperado ≈ 60 %). Com 7 chunks a variação
+  é grande, por isso fizeram-se 3 corridas: 10/21 = 47,6 %.
+
+**Observações para a defesa:**
+
+- **11(b):** o α muda pouco (desvio 17,9 → 12,1 → 11,3 pp), porque com N = 4 e R = 3 cada chunk vai
+  para 3 das 4 réplicas. A tem 40 % da capacidade, mas só pode receber 1/3 das cópias. Em todos
+  os α, o primeiro `SUBREPLICADO` aparece quando B e C deixam de ter espaço para chunk + margem.
+- **11(f):** o `INVENTARIO` da réplica (código da E2-03) só lista ficheiros cujo SHA-256 é o nome.
+  É o terceiro detetor, ao lado do hash na leitura e do `POSSE?`.
+  - Na fase 1, um chunk trocado em C não foi desafiado em 3 minutos. Há 36 pares (réplica,
+    chunk) e um desafio a cada 5 s, o que dá em média 180 s até um par concreto.
+  - Nessa fase os chunks adulterados sobrepunham-se (o mesmo chunk alterado em B e apagado em D),
+    por isso houve chunks com só 1 cópia válida, sem perda.
+- **Falha 5:** 135 registos duráveis "perdidos" e o LSN 28 reutilizado. A regra do `DELETE`
+  adiado salvou os chunks em A, B e C, que anunciavam v4 > v1. D, com o manifesto v1, recebeu
+  `DELETE`.
+- **Falha 3:** o líder marcou `DURAVEL` com o `ACK` falso de D e o de B, quando só havia uma cópia
+  real. O `ArquivoCheck` acusa `catalogo diferente da realidade = 1`.
+- **Falha 6:** o salt aleatório por chunk dá DEKs diferentes, por isso o nonce repetido não repete
+  o keystream. Continua a ser um erro.
+- **Janela de reparação real:** o estado das réplicas só é avaliado a cada `PERIODO_HB_MS`, por
+  isso `MORTA` cai entre *t*f + 8 e *t*f + 12 s e a reparação até *t*f + 17 s. Medido: 10,0–14,5 s.
+
+### Decisão do Tiago: `POSSE?` sem resposta de uma réplica parada (opção a)
+
+Em `suspeita` (A suspensa 8 s, sem Falha 4) houve 1 `REPARACAO`, e o mesmo em 11(c) com `kill -9`:
+
+1. o `POSSE?` foi enviado a A quando ainda estava `VIVA`, mas já parada;
+2. sem resposta em 4 s, deu `POSSE_FALHOU` e a cópia saiu do catálogo;
+3. a ronda seguinte "reparou" para a própria A (excluída só por já não estar no catálogo).
+
+A cópia estava intacta: o `POSSE?` seguinte a A deu `OK`. É a letra da Issue (5.3: "não chegar em
+`ACK_TIMEOUT_MS` → `POSSE_FALHOU`"), mas choca com o espírito do critério "`SUSPEITA` não provoca
+reparações".
+
+Opções:
+1. Na expiração, se a réplica já não estiver `VIVA`, registar `POSSE-ADIADA` sem retirar a cópia
+   (o desafio já foi gasto e não se repete). Se for uma falha real, `MORTA` trata dela.
+2. Também não escolher como destino de reparação uma réplica `SUSPEITA`.
+3. Deixar como está e explicar na defesa.
+
+**Decisão do Tiago (08/12/2026): opção (a).**
+
+Implementação (`Reconciler.expirarPosse`):
+- O desafio sem resposta só dá `POSSE_FALHOU` se a réplica continuar `VIVA` **e** tiver mandado
+  pelo menos um `HB` depois de o desafio sair (`EmCurso.enviadoEm` comparado com
+  `ultimoHeartbeat`). Caso contrário regista `POSSE-ADIADA` e a cópia fica no catálogo.
+- **Porquê também o `HB`:** uma réplica que pára logo depois de um `HB` ainda está `VIVA` quando o
+  desafio expira. Fica `SUSPEITA` só 6 s depois do último `HB`, avaliado a cada 2 s, e o desafio
+  expira aos 4 s. Só com o estado, o caso de `suspeita` continuaria a dar `POSSE_FALHOU`.
+- Uma réplica que continua a mandar `HB` mas não responde, ou que responde errado (mesmo
+  `SUSPEITA`), continua a dar `POSSE_FALHOU`: está a funcionar e não tem os bytes.
+- O desafio já foi gasto (`consumir` antes de enviar) e não se repete.
+- Testes novos em `ReconcilerTest` (222/222):
+  - `semRespostaDeReplicaSemHbFicaAdiada`;
+  - `semRespostaDeReplicaSuspeitaFicaAdiada`;
+  - `respostaErradaDeReplicaSuspeitaFalhaNaMesma`.
+  - `semRespostaFalhaERespostaTardiaEIgnorada` passou a mandar um `HB` depois do desafio.
+
+**Limitação (para a defesa):** uma réplica maliciosa podia deixar de mandar `HB` durante ~4 s
+sempre que recebe um `POSSE?`, sem chegar a `SUSPEITA` (6 s), e escapar a todos os desafios.
+Continuaria a ser apanhada pelo hash na leitura (`/recuperar`, `FETCH` de reparação) e não pelo
+desafio. Correção possível: contar as `POSSE-ADIADA` seguidas por réplica e, à terceira, tratar
+como falha.

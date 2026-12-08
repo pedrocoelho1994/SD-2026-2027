@@ -192,6 +192,12 @@ class ReplicaServiceTest {
                             + ";" + binB64);
         }
 
+        /** E2-04: publica uma mensagem do líder num tópico (tpf-r-<id> ou tpf-ctl). */
+        void enviar(String topico, String conteudo) {
+
+            ligacao.send("PUB;" + topico + ";" + conteudo);
+        }
+
         void desligarReplica() {
 
             ligacao.close(
@@ -713,5 +719,276 @@ class ReplicaServiceTest {
         exigirMensagem(
                 "PUB;tpf-lider;HB;"
                         + ID + ";3;" + QUOTA);
+    }
+
+    // ------------------------------------------------------------------
+    // E2-04: FETCH, DELETE, MANIFESTO, MANIFESTO?, INVENTARIO? e POSSE?
+    // ------------------------------------------------------------------
+
+    /** .hdr no formato real (keyVersion;saltBase64;nonceBase64), preciso para o FETCH. */
+    private static byte[] hdrReal(byte[] salt, byte[] nonce) {
+
+        return ("1;" + Base64.getEncoder().encodeToString(salt)
+                + ";" + Base64.getEncoder().encodeToString(nonce))
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Guarda um chunk com STORE e espera pelo ACK. */
+    private String guardar(byte[] hdr, byte[] bin) throws Exception {
+
+        String chunkId = sha256(bin);
+
+        servidor.enviarStore(chunkId, hdr, bin);
+
+        exigirMensagem(prefixoAck(chunkId));
+
+        return chunkId;
+    }
+
+    private static Wire.Manifesto manifesto(long versao) {
+
+        byte[] dados = ("manifesto cifrado v" + versao)
+                .getBytes(StandardCharsets.UTF_8);
+
+        return new Wire.Manifesto(versao, "a".repeat(64), 1,
+                new byte[32], new byte[12], dados);
+    }
+
+    @Test
+    void fetchDevolveOsBytesEOCabecalhoSemVerificar()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        byte[] salt = new byte[32];
+        salt[0] = 7;
+        byte[] nonce = new byte[12];
+        nonce[0] = 9;
+        byte[] bin = {11, 22, 33, 44};
+
+        String chunkId = guardar(hdrReal(salt, nonce), bin);
+
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.Fetch("p1", chunkId).encode());
+
+        Wire.Data data = Wire.Data.decode(
+                exigirMensagem("PUB;tpf-lider;DATA;")
+                        .substring("PUB;tpf-lider;".length()));
+
+        assertEquals(ID, data.replica());
+        assertEquals("p1", data.pedido());
+        assertEquals(chunkId, data.chunkId());
+        assertEquals(1, data.versaoChave());
+        assertArrayEquals(salt, data.salt());
+        assertArrayEquals(nonce, data.nonce());
+        assertArrayEquals(bin, data.dados());
+
+        // A réplica não verifica nem corrige: um .bin estragado é devolvido tal como está.
+        Files.write(diretorioDados().resolve(chunkId + ".bin"), new byte[] {1, 2, 3, 4});
+
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.Fetch("p2", chunkId).encode());
+
+        assertArrayEquals(new byte[] {1, 2, 3, 4},
+                Wire.Data.decode(exigirMensagem("PUB;tpf-lider;DATA;r1;p2;")
+                        .substring("PUB;tpf-lider;".length())).dados());
+
+        // Chunk inexistente: não responde.
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.Fetch("p3", "b".repeat(64)).encode());
+
+        assertNull(aguardarMensagem("PUB;tpf-lider;DATA;", 1000));
+    }
+
+    @Test
+    void deleteApagaOsDoisFicheirosEAtualizaOEspacoUsado()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        byte[] bin = {1, 2, 3, 4, 5, 6};
+
+        String chunkId = guardar(criarHdr(), bin);
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";" + bin.length + ";");
+
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.Delete(chunkId).encode());
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";0;");
+
+        assertFalse(Files.exists(diretorioDados().resolve(chunkId + ".bin")));
+        assertFalse(Files.exists(diretorioDados().resolve(chunkId + ".hdr")));
+
+        String eventos = Files.readString(
+                diretorioTemporario.resolve("eventos-" + ID + ".txt"));
+
+        assertTrue(eventos.contains("REMOVIDO;" + chunkId),
+                "falta o evento REMOVIDO: " + eventos);
+    }
+
+    @Test
+    void guardaSoOManifestoMaisAltoEAnunciaAVersaoNoHb()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        String v2 = manifesto(2).encode();
+
+        servidor.enviar(Wire.topicoReplica(ID), v2);
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";0;" + QUOTA + ";2");
+
+        // Uma versão antiga é ignorada: o ficheiro e o HB continuam com a v2.
+        servidor.enviar(Wire.topicoReplica(ID), manifesto(1).encode());
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";0;" + QUOTA + ";2");
+
+        assertEquals(v2, Files.readString(
+                diretorioDados().resolve("manifesto.bin"), StandardCharsets.UTF_8));
+
+        // Escrita atómica: não fica nenhum ficheiro temporário ao lado do manifesto.
+        try (var ficheiros = Files.list(diretorioDados())) {
+
+            assertEquals(java.util.List.of(), ficheiros
+                    .map(f -> f.getFileName().toString())
+                    .filter(n -> n.startsWith("manifesto") && !n.equals("manifesto.bin"))
+                    .toList());
+        }
+
+        // MANIFESTO? (difusão em tpf-ctl): responde com a mensagem guardada, byte a byte.
+        servidor.enviar(Wire.TOPICO_CTL,
+                new Wire.PedidoManifesto("q1").encode());
+
+        assertEquals("PUB;tpf-lider;" + v2,
+                exigirMensagem("PUB;tpf-lider;MANIFESTO;"));
+    }
+
+    @Test
+    void manifestoGuardadoSobreviveAoReinicio()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        servidor.enviar(Wire.topicoReplica(ID), manifesto(5).encode());
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";0;" + QUOTA + ";5");
+
+        processoReplica.destroy();
+        processoReplica.waitFor(5, TimeUnit.SECONDS);
+
+        // Religa sem token (a identidade já existe) e anuncia logo a versão guardada.
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        Path classes = Path.of(ReplicaService.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+
+        ProcessBuilder builder = new ProcessBuilder(java.toString(),
+                "-Dtpf.PERIODO_HB_MS=200", "-cp", classes.toString(),
+                "tpf.ReplicaService", ID, "ws://127.0.0.1:" + servidor.getPort(),
+                Long.toString(QUOTA));
+
+        builder.directory(diretorioTemporario.toFile());
+        builder.redirectErrorStream(true);
+        builder.redirectOutput(diretorioTemporario.resolve("replica2.log").toFile());
+
+        processoReplica = builder.start();
+
+        exigirMensagem("PUB;tpf-lider;HB;" + ID + ";0;" + QUOTA + ";5");
+    }
+
+    @Test
+    void inventarioPedidoTrazOPedidoEOsChunks()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        String chunkId = guardar(criarHdr(), new byte[] {5, 4, 3});
+
+        servidor.enviar(Wire.TOPICO_CTL,
+                new Wire.PedidoInventario("i7").encode());
+
+        assertEquals("PUB;tpf-lider;INVENTARIO;" + ID + ";i7;1;" + chunkId,
+                exigirMensagem("PUB;tpf-lider;INVENTARIO;" + ID + ";i7;"));
+    }
+
+    @Test
+    void posseRespondeComOHashDoNonceEDoIntervalo()
+            throws Exception {
+
+        iniciarReplica();
+
+        aguardarAutenticacao();
+
+        byte[] bin = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+
+        String chunkId = guardar(criarHdr(), bin);
+
+        byte[] nonce = {42, 43, 44};
+
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.PedidoPosse("d1", chunkId, 2, 5, nonce).encode());
+
+        MessageDigest esperado = MessageDigest.getInstance("SHA-256");
+        esperado.update(nonce);
+        esperado.update(bin, 2, 5);
+
+        assertEquals("PUB;tpf-lider;POSSE;" + ID + ";d1;"
+                        + HexFormat.of().formatHex(esperado.digest()),
+                exigirMensagem("PUB;tpf-lider;POSSE;"));
+
+        // Intervalo fora do ficheiro ou chunk inexistente: não responde (o líder conta como falha).
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.PedidoPosse("d2", chunkId, 8, 5, nonce).encode());
+        servidor.enviar(Wire.topicoReplica(ID),
+                new Wire.PedidoPosse("d3", "c".repeat(64), 0, 1, nonce).encode());
+
+        assertNull(aguardarMensagem("PUB;tpf-lider;POSSE;", 1000));
+    }
+
+    @Test
+    void falha3EnviaAckSemGravarETermina()
+            throws Exception {
+
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        Path classes = Path.of(ReplicaService.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+
+        ProcessBuilder builder = new ProcessBuilder(java.toString(),
+                "-Dtpf.falhas=3", "-Dtpf.PERIODO_HB_MS=200", "-cp", classes.toString(),
+                "tpf.ReplicaService", ID, "ws://127.0.0.1:" + servidor.getPort(),
+                Long.toString(QUOTA), TOKEN);
+
+        builder.directory(diretorioTemporario.toFile());
+        builder.redirectErrorStream(true);
+        builder.redirectOutput(diretorioTemporario.resolve("replica.log").toFile());
+
+        processoReplica = builder.start();
+
+        aguardarAutenticacao();
+
+        byte[] bin = {9, 8, 7};
+        String chunkId = sha256(bin);
+
+        servidor.enviarStore(chunkId, criarHdr(), bin);
+
+        // O líder recebe um ACK válido...
+        assertEquals(prefixoAck(chunkId) + chunkId,
+                exigirMensagem(prefixoAck(chunkId)));
+
+        // ...mas a réplica terminou sem gravar.
+        assertTrue(processoReplica.waitFor(5, TimeUnit.SECONDS), "a replica devia ter terminado");
+        assertEquals(137, processoReplica.exitValue());
+        assertFalse(Files.exists(diretorioDados().resolve(chunkId + ".bin")));
+        assertFalse(Files.exists(diretorioDados().resolve(chunkId + ".hdr")));
     }
 }

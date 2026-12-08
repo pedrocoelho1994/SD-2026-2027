@@ -77,7 +77,7 @@ public final class Reconciler {
     private final java.util.Random sorteio = new java.security.SecureRandom();
 
     /** Desafio enviado e à espera de POSSE (pedido -> desafio). */
-    private record EmCurso(String replica, String chunkId, String esperado) {
+    private record EmCurso(String replica, String chunkId, String esperado, long enviadoEm) {
     }
 
     private final Map<String, EmCurso> emCurso = new ConcurrentHashMap<>();
@@ -156,6 +156,13 @@ public final class Reconciler {
         for (Catalogo.ChunkInfo info : catalogo.listar()) {          // cópia do catálogo
             Set<String> validas = copiasQueContam(info.chunkId());
             if (validas.size() < r) {
+                // STORE em curso (distribuição inicial ou reparação, à espera de ACK): ainda não é
+                // sub-replicado. Sem isto, um chunk acabado de selar aparecia como "1/3" entre o
+                // 1.º e o 2.º ACK (visto no ensaio ao vivo) e o 11(b) parava num falso alarme.
+                if (lider.pendente(info.chunkId())) {
+                    if (subreplicadosAnunciados.contains(info.chunkId())) agoraSub.add(info.chunkId());
+                    continue;
+                }
                 fila.add(new Candidato(info, validas));
                 agoraSub.add(info.chunkId());
                 // SUBREPLICADO só quando o chunk passa a sub-replicado (não a cada 5 s).
@@ -359,7 +366,7 @@ public final class Reconciler {
         }
         Desafios.Desafio desafio = d.get();
         String pedido = UUID.randomUUID().toString();
-        emCurso.put(pedido, new EmCurso(replica, chunkId, desafio.esperado()));
+        emCurso.put(pedido, new EmCurso(replica, chunkId, desafio.esperado(), System.currentTimeMillis()));
         lider.enviar(Wire.topicoReplica(replica), new Wire.PedidoPosse(pedido, chunkId,
                 desafio.inicio(), desafio.comprimento(), desafio.nonce()).encode());
         if (!executor.isShutdown()) {
@@ -387,11 +394,27 @@ public final class Reconciler {
         }
     }
 
+    /**
+     * Desafio sem resposta em ACK_TIMEOUT_MS. Decisão do Tiago (opção a): se a réplica já não
+     * está VIVA, ou não mandou nenhum HB desde que o desafio saiu, está parada por inteiro (pausa,
+     * rede, processo morto) e não é prova de que perdeu o chunk. Regista POSSE-ADIADA e a cópia
+     * fica; se a falha for real, MORTA trata dela. O desafio já foi gasto e não se repete.
+     * Uma réplica que continua a mandar HB mas não responde ao desafio dá POSSE_FALHOU.
+     */
     void expirarPosse(String pedido) {
         EmCurso e = emCurso.remove(pedido);
-        if (e != null) {
-            falhou(e, "sem resposta em " + Wire.ACK_TIMEOUT_MS + " ms");
+        if (e == null) {
+            return;
         }
+        Optional<Registry.ReplicaInfo> info = registry.obter(e.replica());
+        boolean viva = info.map(i -> i.estado() == Registry.Estado.VIVA).orElse(false);
+        boolean hbDepois = info.map(i -> i.ultimoHeartbeat() > e.enviadoEm()).orElse(false);
+        if (!viva || !hbDepois) {
+            lider.evento("POSSE-ADIADA", e.chunkId() + ";" + e.replica() + " sem resposta, mas a replica "
+                    + (!viva ? "ja nao esta VIVA" : "nao mandou HB desde o desafio") + ": a copia fica");
+            return;
+        }
+        falhou(e, "sem resposta em " + Wire.ACK_TIMEOUT_MS + " ms");
     }
 
     /** Retira a cópia do catálogo; a reparação acontece na ronda seguinte. */

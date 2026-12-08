@@ -28,6 +28,12 @@ import java.util.stream.Stream;
 
 public final class ReplicaService implements AutoCloseable {
 
+    // E2-04 - Falha injetada 3 (-Dtpf.falhas=3 no comando da réplica).
+    private static final boolean FALHA_3 = java.util.Arrays
+            .stream(System.getProperty("tpf.falhas", "").split(","))
+            .map(String::trim)
+            .anyMatch("3"::equals);
+
     private final String id;
     private final URI url;
     private final long quotaBytes;
@@ -441,6 +447,20 @@ public final class ReplicaService implements AutoCloseable {
                             "QUOTA", chunkId);
 
                     return;
+                }
+
+                if (FALHA_3) {
+                    // E2-04, Falha 3: ACK antes de gravar e a réplica termina logo a seguir
+                    // (como um kill -9 entre o ACK e a escrita). O líder conta uma cópia que
+                    // nunca chegou ao disco.
+                    registarEvento("FALHA3", chunkId + " ACK antes de gravar; replica terminada");
+                    try {
+                        publicar(destino, "ACK;" + id + ";" + chunkId + ";" + chunkId)
+                                .get(2, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (Exception ignorada) {
+                        // termina de qualquer forma
+                    }
+                    Runtime.getRuntime().halt(137);
                 }
 
                 try {

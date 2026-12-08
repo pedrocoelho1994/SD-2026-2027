@@ -258,11 +258,56 @@ class ReconcilerTest {
         assertEquals(Set.of(), catalogo.copias(c));
     }
 
+    /** A réplica mandou um HB depois de o desafio sair: está a funcionar. */
+    private void heartbeatDepoisDoDesafio(String id) throws InterruptedException {
+        Thread.sleep(3);
+        registry.registar(id, 100 * MB, registry.obter(id).orElseThrow().utilizado());
+    }
+
+    /** Decisão do Tiago (opção a): réplica parada por inteiro (sem HB desde o desafio). */
     @Test
-    void semRespostaFalhaERespostaTardiaEIgnorada() {
+    void semRespostaDeReplicaSemHbFicaAdiada() {
         String c = chunkComBytes('1', "A", "B");
         rec.desafiar("A", c);
         Wire.PedidoPosse q = lider.ultimoPedidoPosse();
+        rec.expirarPosse(q.pedido());                       // nenhum HB de A desde o desafio
+        assertEquals(1, lider.contar("POSSE-ADIADA " + c + ";A"));
+        assertEquals(0, lider.contar("POSSE_FALHOU"));
+        assertEquals(Set.of("A", "B"), catalogo.copias(c));
+        assertEquals(0, rec.desafiosEmCurso());
+    }
+
+    /** Decisão do Tiago (opção a): réplica que entretanto ficou SUSPEITA. */
+    @Test
+    void semRespostaDeReplicaSuspeitaFicaAdiada() throws InterruptedException {
+        String c = chunkComBytes('1', "A", "B");
+        rec.desafiar("A", c);
+        Wire.PedidoPosse q = lider.ultimoPedidoPosse();
+        heartbeatDepoisDoDesafio("A");
+        registry.atualizarEstado("A", Registry.Estado.SUSPEITA);
+        rec.expirarPosse(q.pedido());
+        assertEquals(1, lider.contar("POSSE-ADIADA " + c + ";A"));
+        assertEquals(Set.of("A", "B"), catalogo.copias(c));
+    }
+
+    /** Uma resposta errada é prova de que os bytes não estão lá, mesmo de uma réplica SUSPEITA. */
+    @Test
+    void respostaErradaDeReplicaSuspeitaFalhaNaMesma() {
+        String c = chunkComBytes('1', "A", "B");
+        rec.desafiar("A", c);
+        Wire.PedidoPosse q = lider.ultimoPedidoPosse();
+        registry.atualizarEstado("A", Registry.Estado.SUSPEITA);
+        rec.onPosse("A", new Wire.Posse("A", q.pedido(), "00".repeat(32)));
+        assertEquals(1, lider.contar("POSSE_FALHOU " + c + ";A resposta errada"));
+        assertEquals(Set.of("B"), catalogo.copias(c));
+    }
+
+    @Test
+    void semRespostaFalhaERespostaTardiaEIgnorada() throws InterruptedException {
+        String c = chunkComBytes('1', "A", "B");
+        rec.desafiar("A", c);
+        Wire.PedidoPosse q = lider.ultimoPedidoPosse();
+        heartbeatDepoisDoDesafio("A");                       // continua a mandar HB, mas não responde
         rec.expirarPosse(q.pedido());                       // passou ACK_TIMEOUT_MS
         assertEquals(1, lider.contar("POSSE_FALHOU " + c + ";A sem resposta"));
         assertEquals(Set.of("B"), catalogo.copias(c));
@@ -314,6 +359,36 @@ class ReconcilerTest {
         assertEquals(Set.of("A", "B", "C"), catalogo.copias(c));
         assertTrue(lider.enviados.contains("tpf-r-C|POSSE?"));           // opção (c): logo
         assertEquals(c, lider.ultimoPedidoPosse().chunkId());
+    }
+
+    /** Ensaio ao vivo: chunk acabado de selar com 1 ACK de 3, STORE ainda em curso. */
+    @Test
+    void distribuicaoEmCursoNaoEAnunciadaComoSubreplicada() {
+        String c = chunk('1', 1, "A");
+        lider.pendentes.add(c);
+        assertEquals(0, rec.repararSubreplicados());
+        assertEquals(0, lider.contar("SUBREPLICADO"));
+        // Os ACK em falta não chegaram (reserva expirou): agora sim, é sub-replicado.
+        lider.pendentes.remove(c);
+        lider.locais.add(c);
+        assertEquals(1, rec.repararSubreplicados());
+        assertEquals(1, lider.contar("SUBREPLICADO " + c + " 1/3"));
+    }
+
+    /** Falha 4: só as VIVA contam, por isso uma réplica SUSPEITA já provoca reparação. */
+    @Test
+    void falha4SuspeitaJaProvocaReparacao() {
+        String c1 = chunk('1', 1, "A", "B", "C");
+        lider.locais.add(c1);
+        registry.atualizarEstado("B", Registry.Estado.SUSPEITA);
+        assertEquals(0, rec.repararSubreplicados());                    // sem a falha: B conta
+        try {
+            Falhas.definirParaTeste(4);
+            assertEquals(1, rec.repararSubreplicados());
+            assertEquals(List.of("11<-selados copias=2"), lider.reparacoes);
+        } finally {
+            Falhas.definirParaTeste();
+        }
     }
 
     /** Incidente do ensaio 11a: líder com catálogo vazio (v0) e réplicas com o manifesto v22. */

@@ -201,6 +201,12 @@ public class Registry {
                 exclude
         );
 
+        // E2-04, Falha 1: escolhe mas não reserva. Até ao HB seguinte, o espaço livre visto pela
+        // colocação não desconta os chunks já enviados, e o líder promete mais do que a quota.
+        if (Falhas.ativa(1)) {
+            return List.copyOf(escolhidas);
+        }
+
         List<String> reservadas = new ArrayList<>();
 
         for (String replicaId : escolhidas) {

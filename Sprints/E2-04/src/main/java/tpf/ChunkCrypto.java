@@ -74,7 +74,9 @@ public final class ChunkCrypto {
         byte[] salt = new byte[SALT_BYTES];
         byte[] nonce = new byte[NONCE_BYTES];
         RNG.nextBytes(salt);
-        RNG.nextBytes(nonce);
+        if (!Falhas.ativa(6)) {
+            RNG.nextBytes(nonce);
+        }   // E2-04, Falha 6: nonce fixo a zero em todos os chunks (o salt continua aleatório)
 
         byte[] dek = deriveDek(masterKey, salt);
         byte[] aad = buildAad(KEY_VERSION, salt, nonce);
@@ -84,7 +86,9 @@ public final class ChunkCrypto {
         cipher.updateAAD(aad);
         byte[] ciphertext = cipher.doFinal(plaintextPadded);
 
-        String chunkId = sha256Hex(ciphertext);
+        // E2-04, Falha 2: chunkId sobre o texto em claro (as réplicas recusam o STORE, porque
+        // verificam SHA-256(bin) = chunkId, e o hash passa a identificar o conteúdo em claro).
+        String chunkId = Falhas.ativa(2) ? sha256Hex(plaintextPadded) : sha256Hex(ciphertext);
         return new Sealed(chunkId, KEY_VERSION, salt, nonce, ciphertext);
     }
 

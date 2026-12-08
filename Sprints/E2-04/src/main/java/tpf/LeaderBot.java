@@ -854,31 +854,44 @@ public class LeaderBot extends ListenerAdapter {
      */
     private void handleConfigR(SlashCommandInteractionEvent event) {
         int n = event.getOption("r", 0, OptionMapping::getAsInt);
+        event.reply(configurarR(n)).setEphemeral(true).queue();
+    }
+
+    /** Lógica do /config r, partilhada com o líder sem Discord dos ensaios (LiderLocal). */
+    String configurarR(int n) {
         long identidades = registry.listar().stream()
                 .filter(r -> !revogadas.contains(r.replicaId())).count();
         if (n < Wire.W_MIN) {
-            event.reply("❌ R tem de ser pelo menos W_MIN = " + Wire.W_MIN + ".").setEphemeral(true).queue();
-            return;
+            return "❌ R tem de ser pelo menos W_MIN = " + Wire.W_MIN + ".";
         }
         if (n > identidades) {
-            event.reply("❌ R = " + n + " é maior do que o número de réplicas conhecidas (" + identidades
-                    + "): nunca convergiria.").setEphemeral(true).queue();
-            return;
+            return "❌ R = " + n + " é maior do que o número de réplicas conhecidas (" + identidades
+                    + "): nunca convergiria.";
         }
         int anterior = catalogo.fatorReplicacao();
         try {
             catalogo.definirFatorReplicacao(n);
             registarEvento("CONFIG", "R " + anterior + " -> " + n);
-            event.reply("✅ R alterado de " + anterior + " para " + n + ". O reconciliador vai "
+            return "✅ R alterado de " + anterior + " para " + n + ". O reconciliador vai "
                     + (n > anterior ? "repor cópias" : n < anterior ? "remover o excesso" : "manter tudo")
-                    + "; acompanha em `/estado`.").setEphemeral(true).queue();
+                    + "; acompanha em `/estado`.";
         } catch (RuntimeException | IOException e) {
-            event.reply("❌ Erro ao alterar R: " + e.getMessage()).setEphemeral(true).queue();
+            return "❌ Erro ao alterar R: " + e.getMessage();
         }
     }
 
+    /** Para os ensaios sem Discord: token de uso único para uma réplica nova. */
+    String gerarTokenReplica() {
+        return pubSubHub.gerarToken();
+    }
+
+    /** Para os ensaios sem Discord: o líder já saiu da recuperação total? */
+    boolean emFaseNormal() {
+        return fase == Fase.NORMAL;
+    }
+
     /** E2-04 - Texto do /estado (réplicas, manifesto, cópias por chunk, reparações em curso). */
-    private synchronized String textoEstado() {
+    synchronized String textoEstado() {
         StringBuilder e = new StringBuilder();
         if (fase != Fase.NORMAL) e.append("⏳ RECUPERANDO (").append(fase).append(")\n\n");
         int r = catalogo.fatorReplicacao();
@@ -940,6 +953,16 @@ public class LeaderBot extends ListenerAdapter {
         }
     }
 
+    /** Lógica do /recuperar, partilhada com o líder sem Discord dos ensaios (LiderLocal). */
+    Recovery.Resultado recuperarIntervalo(long de, long ate) throws IOException {
+        long t0 = System.currentTimeMillis();
+        Recovery.Resultado r = recovery.recuperar(de, ate);
+        long ms = System.currentTimeMillis() - t0;
+        registarEvento("RECUPERAR", de + "-" + ate + " registos=" + r.registos().size()
+                + " emFalta=" + r.emFalta() + " naoCobertos=" + r.naoCobertos() + " " + ms + "ms");
+        return r;
+    }
+
     /**
      * E2-04 - /recuperar: lê o intervalo SÓ a partir das réplicas (Recovery.recuperar).
      * Pode demorar vários ACK_TIMEOUT_MS, por isso usa deferReply (o Discord exige resposta
@@ -949,10 +972,8 @@ public class LeaderBot extends ListenerAdapter {
         event.deferReply(true).queue(hook -> CompletableFuture.runAsync(() -> {
             try {
                 long t0 = System.currentTimeMillis();
-                Recovery.Resultado r = recovery.recuperar(de, ate);
+                Recovery.Resultado r = recuperarIntervalo(de, ate);
                 long ms = System.currentTimeMillis() - t0;
-                registarEvento("RECUPERAR", de + "-" + ate + " registos=" + r.registos().size()
-                        + " emFalta=" + r.emFalta() + " naoCobertos=" + r.naoCobertos() + " " + ms + "ms");
 
                 StringBuilder resumo = new StringBuilder("✅ Recuperados **" + r.registos().size()
                         + "** registos (LSN " + de + "–" + ate + ") a partir das réplicas, em " + ms + " ms.");

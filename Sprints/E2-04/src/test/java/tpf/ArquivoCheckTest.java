@@ -1,6 +1,7 @@
 package tpf;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -212,6 +213,50 @@ class ArquivoCheckTest {
         String s = correr(lider.toString(), repB.toString(), "--referencia", ref.toString());
         assertTrue(s.contains("B: INTEGRIDADE=0 POSSE_FALHOU=1 COPIA_PERDIDA=0"), s);
         assertTrue(s.contains("C: INTEGRIDADE=0 POSSE_FALHOU=0 COPIA_PERDIDA=1"), s);   // ADIADA não conta
+    }
+
+    @Test
+    void semStoreNaoHaSobreposicao() throws Exception {
+        String s = correr(lider.toString(), repB.toString());
+        assertTrue(s.contains("B: pico prometido pelo lider 0 B (0.0% da quota) | STORE recusados por quota: 0"), s);
+        assertFalse(s.contains("SOBREPOSICAO"), s);
+    }
+
+    /** Falha 1: três STORE de 400 B para B sem ACK, dentro de ACK_TIMEOUT_MS, com quota 1000. */
+    @Test
+    void falha1SobreposicaoDeQuotasDetetada() throws Exception {
+        String a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64);
+        Files.writeString(lider.resolve("catalogo.txt"), "TPF-CATALOGO;1;9;3;4;3\n"
+                + a + ";1;1;400;;SELADO\n" + b + ";2;2;400;;SELADO\n" + c + ";3;3;400;;SELADO\n");
+        Files.writeString(lider.resolve("eventos-lider.txt"),
+                "2026-12-08T12:00:00.000Z;STORE;" + a + " -> B\n"
+                + "2026-12-08T12:00:00.100Z;ACK;" + a + " B\n"
+                + "2026-12-08T12:00:00.200Z;STORE;" + b + " -> B\n"
+                + "2026-12-08T12:00:00.300Z;STORE;" + c + " -> B\n");
+        Files.writeString(tmp.resolve("eventos-B.txt"),
+                "2026-12-08T09:59:00Z;ARRANQUE;B quota=1000\n2026-12-08T12:00:00.350Z;QUOTA;" + c + "\n");
+        String s = correr(lider.toString(), repB.toString());
+        assertTrue(s.contains("B: pico prometido pelo lider 1200 B (120.0% da quota) | STORE recusados por quota: 1"
+                + "   <-- SOBREPOSICAO DE QUOTAS"), s);
+    }
+
+    /** Falha 6 (nonce repetido) e Falha 2 (nome do .bin não é o SHA-256 do conteúdo). */
+    @Test
+    void nonceRepetidoENomeErradoDetetados() throws Exception {
+        String limpo = correr(lider.toString(), repB.toString(), repC.toString(), "--cabecalhos");
+        assertTrue(limpo.contains("nao e o SHA-256 do conteudo (replicas e selados/): 0"), limpo);
+        assertTrue(limpo.contains("nonces partilhados por chunks diferentes: 0"), limpo);
+
+        String zero = Base64.getEncoder().encodeToString(new byte[12]);
+        Files.writeString(repB.resolve(chunkX + ".hdr"), "1;c2FsdDE=;" + zero);
+        guardar(repB, chunkY, bytesY);
+        Files.writeString(repB.resolve(chunkY + ".hdr"), "1;c2FsdDI=;" + zero);
+        // Sem --cabecalhos (as 6 secções especificadas), o nonce repetido não é verificado.
+        assertFalse(correr(lider.toString(), repA.toString(), repB.toString()).contains("nonces partilhados"));
+        String s = correr(lider.toString(), repA.toString(), repB.toString(), "--cabecalhos");
+        assertTrue(s.contains("nonces partilhados por chunks diferentes: 1 (o mais repetido em 2 chunks)"
+                + "   <-- NONCE REPETIDO"), s);
+        assertTrue(s.contains("nao e o SHA-256 do conteudo (replicas e selados/): 1"), s);   // X adulterado em A
     }
 
     @Test

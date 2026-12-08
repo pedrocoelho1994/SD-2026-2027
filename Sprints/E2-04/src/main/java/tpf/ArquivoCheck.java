@@ -45,7 +45,7 @@ public final class ArquivoCheck {
     record ChunkCat(String chunkId, long lsnDe, long lsnAte, Set<String> replicas, String estado) {
     }
 
-    record Argumentos(Path lider, List<Path> replicas, Path falhas, Path referencia) {
+    record Argumentos(Path lider, List<Path> replicas, Path falhas, Path referencia, boolean cabecalhos) {
     }
 
     private final Argumentos a;
@@ -63,7 +63,7 @@ public final class ArquivoCheck {
         } catch (IllegalArgumentException e) {
             System.err.println("ERRO: " + e.getMessage());
             System.err.println("Utilizacao: ArquivoCheck <pastaLider> <pastaReplica>... [falhas.txt]"
-                    + " [--referencia <eventos-lider-antes.txt>]");
+                    + " [--referencia <eventos-lider-antes.txt>] [--cabecalhos]");
             System.exit(2);
         } catch (IOException e) {
             System.err.println("ERRO de leitura: " + e.getMessage());
@@ -73,9 +73,12 @@ public final class ArquivoCheck {
 
     static Argumentos lerArgumentos(String[] args) {
         Path referencia = null;
+        boolean cabecalhos = false;
         List<String> posicionais = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
-            if (args[i].equals("--referencia")) {
+            if (args[i].equals("--cabecalhos")) {
+                cabecalhos = true;     // decisão do Tiago: verificação de nonces só a pedido
+            } else if (args[i].equals("--referencia")) {
                 if (i + 1 >= args.length) {
                     throw new IllegalArgumentException("--referencia sem ficheiro");
                 }
@@ -112,7 +115,7 @@ public final class ArquivoCheck {
         if (replicas.isEmpty()) {
             throw new IllegalArgumentException("nenhuma pasta de replica");
         }
-        return new Argumentos(lider, List.copyOf(replicas), falhas, referencia);
+        return new Argumentos(lider, List.copyOf(replicas), falhas, referencia, cabecalhos);
     }
 
     void executar() throws IOException {
@@ -316,7 +319,85 @@ public final class ArquivoCheck {
             double var = percentagens.stream().mapToDouble(d -> (d - media) * (d - media)).average().orElse(0);
             out.printf(java.util.Locale.ROOT, "   media=%.2f%% | desvio-padrao=%.2f pontos percentuais%n", media, Math.sqrt(var));
         }
+        sobreposicaoDeQuotas();
         out.println();
+    }
+
+    /**
+     * Decisão do Tiago (Falha 1): a réplica recusa um STORE acima da quota, por isso os ficheiros
+     * nunca a ultrapassam. O que se mede é o que o LÍDER prometeu: ao longo dos eventos, por
+     * réplica, bytes confirmados (ACK, menos REMOVIDO/DELETE) mais STORE ainda sem ACK (que
+     * expiram ao fim de ACK_TIMEOUT_MS). Se o pico passar a quota, houve sobreposição. Conta-se
+     * também os STORE recusados por quota (eventos QUOTA da réplica).
+     */
+    void sobreposicaoDeQuotas() throws IOException {
+        Map<String, Long> tamanhos = tamanhosDosChunks();
+        Map<String, Long> usados = new HashMap<>();
+        Map<String, Map<String, Instant>> emEspera = new HashMap<>();   // replica -> chunk -> STORE
+        Map<String, Map<String, Long>> guardados = new HashMap<>();     // replica -> chunk -> bytes
+        Map<String, Long> pico = new TreeMap<>();
+        for (Evento e : eventosLider()) {
+            String[] p = e.detalhe().split(" ");
+            switch (e.tipo()) {
+                case "STORE" -> {                                    // <chunk> -> <replica>
+                    if (p.length < 3) continue;
+                    String rep = p[2];
+                    Map<String, Instant> espera = emEspera.computeIfAbsent(rep, k -> new HashMap<>());
+                    espera.values().removeIf(t -> t.plusMillis(Wire.ACK_TIMEOUT_MS).isBefore(e.instante()));
+                    espera.put(p[0], e.instante());
+                    long prometido = usados.getOrDefault(rep, 0L);
+                    for (String c : espera.keySet()) prometido += tamanhos.getOrDefault(c, 0L);
+                    pico.merge(rep, prometido, Math::max);
+                }
+                case "ACK" -> {                                      // <chunk> <replica>
+                    if (p.length < 2) continue;
+                    Map<String, Instant> espera = emEspera.get(p[1]);
+                    if (espera != null && espera.remove(p[0]) != null
+                            && guardados.computeIfAbsent(p[1], k -> new HashMap<>())
+                                    .putIfAbsent(p[0], tamanhos.getOrDefault(p[0], 0L)) == null) {
+                        usados.merge(p[1], tamanhos.getOrDefault(p[0], 0L), Long::sum);
+                    }
+                }
+                case "REMOVIDO", "DELETE" -> {                       // <chunk> <replica>[ ...]
+                    if (p.length < 2) continue;
+                    Long b = guardados.getOrDefault(p[1], new HashMap<>()).remove(p[0]);
+                    if (b != null) usados.merge(p[1], -b, Long::sum);
+                }
+                default -> { }
+            }
+        }
+        for (Path rep : a.replicas()) {
+            String id = idReplica(rep);
+            long quota = quotaDe(rep, id);
+            long recusados = lerEventos(rep.toAbsolutePath().normalize().getParent()
+                    .resolve("eventos-" + id + ".txt")).stream().filter(e -> e.tipo().equals("QUOTA")).count();
+            long p = pico.getOrDefault(id, 0L);
+            boolean excede = quota > 0 && p > quota;
+            out.printf(java.util.Locale.ROOT, "   %s: pico prometido pelo lider %d B%s | STORE recusados por quota: %d%s%n",
+                    id, p, quota > 0 ? String.format(java.util.Locale.ROOT, " (%.1f%% da quota)", 100.0 * p / quota) : "",
+                    recusados, excede || recusados > 0 ? "   <-- SOBREPOSICAO DE QUOTAS" : "");
+        }
+    }
+
+    /** Tamanho do .bin de cada chunk: catalogo.txt; senão o SELADO (texto em claro + tag de 16 bytes). */
+    private Map<String, Long> tamanhosDosChunks() throws IOException {
+        Map<String, Long> t = new HashMap<>();
+        for (Evento e : eventosLider()) {
+            if (e.tipo().equals("SELADO")) {
+                try {
+                    t.put(campo(e.detalhe(), "chunkId"), Long.parseLong(campo(e.detalhe(), "tamanho")) + 16);
+                } catch (RuntimeException ignorada) {
+                    // SELADO noutro formato
+                }
+            }
+        }
+        for (String linha : linhas(a.lider().resolve("catalogo.txt"))) {
+            String[] p = linha.split(";", -1);
+            if (p.length == 6 && !linha.startsWith(Catalogo.CABECALHO_MAGIC + ";")) {
+                t.put(p[0], Long.parseLong(p[3]));
+            }
+        }
+        return t;
     }
 
     // ------------------------------------------------------------------
@@ -443,7 +524,41 @@ public final class ArquivoCheck {
         }
         porReplica.forEach((rep, n) -> out.println("   " + rep + ": INTEGRIDADE=" + n[0] + " POSSE_FALHOU=" + n[1]
                 + " COPIA_PERDIDA=" + n[2]));
+        cabecalhosENomes();
         out.println();
+    }
+
+    /**
+     * Falhas 2 e 6, a partir dos ficheiros: .bin cujo nome não é o SHA-256 do conteúdo (Falha 2:
+     * chunkId sobre o texto em claro) e, só com --cabecalhos, nonces repetidos entre chunks
+     * diferentes nos .hdr (Falha 6: nonce fixo). Inclui selados/ do líder, porque com a Falha 2 as réplicas recusam
+     * tudo e não ficam com ficheiros.
+     */
+    void cabecalhosENomes() throws IOException {
+        List<Path> pastas = new ArrayList<>(a.replicas());
+        Path selados = a.lider().resolve("selados");
+        if (Files.isDirectory(selados)) pastas.add(selados);
+        Map<String, Set<String>> porNonce = new TreeMap<>();      // nonce -> chunks
+        int nomesErrados = 0;
+        for (Path pasta : pastas) {
+            for (Path bin : chunksDe(pasta)) {
+                String chunk = bin.getFileName().toString().replace(".bin", "");
+                if (!sha256(Files.readAllBytes(bin)).equals(chunk)) nomesErrados++;
+                Path hdr = pasta.resolve(chunk + ".hdr");
+                if (!Files.isRegularFile(hdr)) continue;
+                String[] h = Files.readString(hdr, StandardCharsets.UTF_8).trim().split(";", -1);
+                if (h.length == 3) porNonce.computeIfAbsent(h[2], k -> new TreeSet<>()).add(chunk);
+            }
+        }
+        long repetidos = porNonce.values().stream().filter(s -> s.size() > 1).count();
+        int maior = porNonce.values().stream().mapToInt(Set::size).max().orElse(0);
+        out.println("   ficheiros .bin cujo nome nao e o SHA-256 do conteudo (replicas e selados/): " + nomesErrados
+                + (nomesErrados > 0 ? "   <-- chunkId nao corresponde ao texto cifrado" : ""));
+        if (!a.cabecalhos()) {
+            return;     // as 6 secções especificadas não olham para os .hdr (ver --cabecalhos)
+        }
+        out.println("   nonces partilhados por chunks diferentes: " + repetidos
+                + (repetidos > 0 ? " (o mais repetido em " + maior + " chunks)   <-- NONCE REPETIDO" : ""));
     }
 
     // ------------------------------------------------------------------

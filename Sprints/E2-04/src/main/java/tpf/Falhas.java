@@ -14,9 +14,14 @@ import java.util.stream.Collectors;
  */
 public final class Falhas {
 
-    private static final Set<Integer> ATIVAS = ler(System.getProperty("tpf.falhas", ""));
+    private static volatile Set<Integer> ATIVAS = ler(System.getProperty("tpf.falhas", ""));
 
     private Falhas() {
+    }
+
+    /** Só para testes: substitui as falhas ativas (chamar com nada para desligar todas). */
+    static void definirParaTeste(Integer... falhas) {
+        ATIVAS = Set.of(falhas);
     }
 
     public static boolean ativa(int n) {

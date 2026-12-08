@@ -22,6 +22,11 @@ Os dados gerados não vão para o Git: `dados-*`, `master.key`, `replicas.txt`, 
 
 ## 2. Ensaio 11(a) automático (sem Discord)
 
+> Este programa (`Ensaio11a`) foi o primeiro ensaio automático e continua útil para a variante
+> `replicasTardias`. O 11(a) **do Épico**, em que o líder termina antes de `SELAGEM_MS` e os
+> últimos 5 registos se perdem, é a experiência `a` da secção 4. Aqui os 5 registos chegam a ser
+> selados antes de o disco ser apagado.
+
 ```bash
 mvn test-compile exec:java -Dexec.classpathScope=test -Dexec.mainClass=tpf.Ensaio11a -Dtpf.CHUNK_MAX_BYTES=8192
 ```
@@ -233,24 +238,68 @@ A cópia tem de ser feita **depois** de o líder ter terminado (passo 6). Se for
 eventos do fim da rajada ficam de fora. Cada evento é escrito no ficheiro logo que acontece,
 sem buffer. Esta cópia é um instrumento do experimentador: o sistema nunca a lê.
 
-## 4. Falhas injetadas
+## 4. Experiências 11(a)–11(f) e falhas injetadas (automático)
 
-Ativam-se com uma propriedade no comando do líder, por exemplo `-Dtpf.falhas=5`, ou várias com
-`-Dtpf.falhas=4,5`.
+O programa `tpf.Experiencias` (em `src/test/java`) corre cada experiência do Épico 2 (secção 4.4) de
+forma repetível. O líder corre num **processo próprio** (`tpf.LiderLocal`, sem Discord, controlado
+por comandos no stdin), para poder ser terminado com `destroyForcibly`, equivalente a `kill -9`. As
+réplicas são o jar do `tpf-replica`. Usa o porto 18765, para não chocar com um líder normal.
 
-| Falha | Efeito | Ensaio |
+```bash
+(cd tpf-replica && mvn -q package -DskipTests)      # o jar tem de ter a Falha 3
+mvn test-compile exec:java -Dexec.classpathScope=test -Dexec.mainClass=tpf.Experiencias -Dexec.args=c
+```
+
+Cada experiência escreve em `ensaios-saida/exp-<nome>/`: as pastas do líder e das réplicas,
+`falhas.txt`, a saída dos processos, `medidas.txt` (valores para as tabelas 12 e 13 do README) e
+`arquivocheck.txt`.
+
+| Nome | O que faz |
+|---|---|
+| `a` | 11(a), Figura 4: 90 registos em 15 s, falha de A, reparação, mais 5 registos e o líder termina **antes de `SELAGEM_MS`** (os 5 perdem-se); líder novo só com `master.key` e `replicas.txt`; A regressa com o manifesto antigo |
+| `b0`, `b1`, `b2` | 11(b) com α = 0, 1, 2: `/rajada 400 50` repetida até ao primeiro `SUBREPLICADO`, ocupação a cada 10 s em `ocupacao.csv`. Quotas 1 MiB, 256 KiB, 512 KiB e 768 KiB (proporção 8:2:4:6) |
+| `c` | 11(c): durante `/rajada 300 100`, termina A, depois B, depois C; cada uma volta 60 s depois de R estar reposto |
+| `d` | 11(d): `/config r 2`, `4`, `3`; réplica E de 10 MB e mais 200 registos |
+| `e` | 11(e): o líder termina a meio de `/rajada 300 100`; disco apagado; recuperação total |
+| `e-variante` | 11(e) com o `manifesto.bin` de D trocado pela cópia guardada no início (D religa-se primeiro) |
+| `f` | 11(f): 1 byte alterado em B, dois `.bin` trocados em C, três `.bin` apagados em D. Fase 1 (Épico): `/recuperar` de tudo e 3 minutos com os processos a correr. Fase 2 (Issue): as mesmas alterações noutros chunks e, logo a seguir, recuperação total |
+| `suspeita` | Critério "uma réplica `SUSPEITA` não provoca reparações": A suspensa 8 s (fica `SUSPEITA`, não chega a `MORTA`) |
+| `falha1` … `falha6`, `falha1-base` | As falhas injetadas (tabela abaixo) |
+
+### Falhas injetadas
+
+Ativam-se com `-Dtpf.falhas=<n>` (várias: `-Dtpf.falhas=4,5`) no comando do líder; a Falha 3 no
+comando da **réplica**. O programa `Experiencias` já as ativa.
+
+| Falha | Efeito | Experiência |
 |---|---|---|
-| 4 | O reconciliador conta só as réplicas VIVA (uma SUSPEITA já provoca reparação) | `kill -STOP` de uma réplica durante 10 s |
-| 5 | `recuperarTudo` aceita o primeiro manifesto que autentica | 11(e) variante, com um `manifesto.bin` antigo numa réplica |
+| 1 | `reserveAndChoose` escolhe mas não reserva: o líder promete mais do que a quota | `falha1`: `/rajada 200 10`, quotas de 24 KiB (2 chunks) e `MARGEM_BYTES` = 0; `falha1-base` é a mesma corrida sem a falha. Com a margem de 64 KiB a falha não se vê a este volume: seria preciso prometer mais de 8 chunks à mesma réplica entre dois `HB` |
+| 2 | `chunkId` = SHA-256 do texto **em claro** | `falha2` |
+| 3 | A réplica envia `ACK` antes de gravar e termina logo a seguir (código 137) | `falha3`: só a réplica D tem a falha |
+| 4 | O reconciliador conta só as réplicas `VIVA` | `falha4`: A suspensa 10 s |
+| 5 | `recuperarTudo` aceita o primeiro manifesto que autentica | `falha5`: como `e-variante`, com o líder novo em `-Dtpf.falhas=5` |
+| 6 | Nonce fixo a zero em todos os chunks (o salt continua aleatório) | `falha6`; `ArquivoCheck` normal e com `--cabecalhos` |
 
-*(As falhas 1, 2, 3 e 6 ficam documentadas quando forem implementadas.)*
+### `kill -STOP` / `kill -CONT` no Windows
+
+O Windows não tem sinais. O script `suspender.ps1` congela todas as threads do processo com
+`NtSuspendProcess` (da própria `ntdll.dll`) e retoma-as com `NtResumeProcess`, como o `kill -STOP`
+e o `kill -CONT`: o processo não morre nem fecha a ligação, só deixa de correr.
+
+```powershell
+.\suspender.ps1 -Replica A -Segundos 8     # suspende A, espera 8 s e retoma
+.\suspender.ps1 -Replica A                 # só suspende (kill -STOP)
+.\suspender.ps1 -Replica A -Retomar        # só retoma (kill -CONT)
+```
+
+Se o PowerShell recusar scripts: `powershell -ExecutionPolicy Bypass -File .\suspender.ps1 ...`.
 
 ## 5. Verificar o arquivo (`ArquivoCheck`)
 
 O `ArquivoCheck` lê apenas ficheiros. Não abre ligações e não usa a `master.key`.
 
 ```
-ArquivoCheck <pastaLider> <pastaReplica>... [falhas.txt] [--referencia <eventos-lider-antes.txt>]
+ArquivoCheck <pastaLider> <pastaReplica>... [falhas.txt] [--referencia <eventos-lider-antes.txt>] [--cabecalhos]
 ```
 
 Regras dos argumentos:
@@ -258,7 +307,7 @@ Regras dos argumentos:
 - O primeiro argumento é a pasta do líder.
 - Os outros argumentos que forem **pastas** são pastas de réplicas (`dados-<id>`).
 - Um argumento que seja um **ficheiro** é o `falhas.txt`.
-- `--referencia` pode aparecer em qualquer posição.
+- `--referencia` e `--cabecalhos` podem aparecer em qualquer posição.
 - Se o ficheiro de referência ou outro caminho não existir, o comando termina com erro.
 
 Depois do ensaio manual:
@@ -273,7 +322,7 @@ No PowerShell, pôr `"-Dexec.mainClass=tpf.ArquivoCheck"` e `"-Dexec.args=..."` 
 |---|---|
 | 1. Durabilidade | LSN aceites (`REGISTO` na referência) que faltam no `registos.log` final. Os que faltam dividem-se em: nunca selados, selados sem `DURAVEL` e **duráveis perdidos**, que têm de ser 0. Sem referência, só se detetam buracos até ao último LSN presente; os LSN posteriores ficam indeterminados |
 | 2. Replicação final | Catálogo comparado com os `.bin` reais (o SHA-256 tem de coincidir com o nome). Mostra cópias corrompidas, chunks órfãos e as contagens `<R`, `=R` e `>R` |
-| 3. Ocupação | Bytes dos chunks em cada réplica a dividir pela quota (evento `ARRANQUE` em `eventos-<id>.txt`). Mostra a média e o desvio-padrão (populacional) |
+| 3. Ocupação | Bytes dos chunks em cada réplica a dividir pela quota (evento `ARRANQUE` em `eventos-<id>.txt`). Mostra a média e o desvio-padrão (populacional). **Sobreposição de quotas** (Falha 1): ao longo dos eventos do líder, bytes confirmados mais `STORE` sem `ACK` (expiram ao fim de `ACK_TIMEOUT_MS`); se o pico passar a quota, ou houver `STORE` recusados por quota (evento `QUOTA` da réplica), assinala `SOBREPOSICAO DE QUOTAS` |
 | 4. Reparações | Para cada linha de `falhas.txt`: instante de MORTA, primeira `REPARACAO` e último `ACK` dessas reparações, e o número de chunks reparados |
 | 5. Zero-knowledge | Procura todas as sequências de 9 caracteres dos registos (autor, canal, texto) em todos os ficheiros das réplicas. Esperado: 0 |
-| 6. Integridade | Eventos `INTEGRIDADE` e `POSSE_FALHOU` por réplica |
+| 6. Integridade | Eventos `INTEGRIDADE`, `POSSE_FALHOU` e `COPIA_PERDIDA` por réplica. `.bin` cujo nome não é o SHA-256 do conteúdo, nas réplicas e em `selados/` (Falha 2). Só com `--cabecalhos`: nonces repetidos entre chunks diferentes nos `.hdr` (Falha 6). Sem a opção, a verificação não é feita, como nas 6 secções especificadas |

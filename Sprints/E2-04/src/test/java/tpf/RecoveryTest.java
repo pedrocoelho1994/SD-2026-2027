@@ -306,6 +306,26 @@ class RecoveryTest {
         assertEquals(3, catalogo.selarManifesto(CHAVE).versao()); // versão seguinte > recuperada
     }
 
+    /** Falha 5: aceita o primeiro que autentica, mesmo antigo; o 2.º chunk (LSN 46-90) perde-se. */
+    @Test
+    void falha5AceitaOPrimeiroManifestoMesmoAntigo() throws Exception {
+        Wire.Manifesto[] v = cenarioFigura4();
+        fonte.rondasManifesto.add(List.of(
+                new Recovery.ManifestoRecebido("A", v[0]),          // A responde primeiro, com v1
+                new Recovery.ManifestoRecebido("B", v[1])));
+        try {
+            Falhas.definirParaTeste(5);
+            Recovery.ResultadoTotal r = rec.recuperarTudo(fonte);
+            assertEquals(1, r.versaoManifesto());
+            assertEquals(1, fonte.contar("MANIFESTO-ESCOLHIDO v1 de A (FALHA 5"));
+            assertEquals(1, catalogo.tamanho());
+            assertEquals(45, r.nRegistos());
+            assertEquals(45, fonte.ultimo);                     // o LSN seguinte seria o 46: reutilizado
+        } finally {
+            Falhas.definirParaTeste();
+        }
+    }
+
     @Test
     void manifestoAdulteradoOuForjadoERejeitado() throws Exception {
         Wire.Manifesto[] v = cenarioFigura4();
