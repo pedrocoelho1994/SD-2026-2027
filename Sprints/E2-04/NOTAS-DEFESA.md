@@ -934,3 +934,16 @@ ronda ou selagem em curso (antes só a interrompiam), para nada ser escrito depo
 `AGUARDA_MANIFESTO`, `registos.log` reconstruído com os LSN 1–95, registo seguinte com o LSN 96.
 `ArquivoCheck`: 0 em falta, 0 duráveis perdidos, 8 chunks `=R`, 0 ficheiros com texto em claro.
 Pior decisão sob o monitor: 4–26 ms nas três últimas execuções (número que está no README).
+
+### Testes da réplica com o Maven (08/12/2026)
+
+Com o Maven instalado, o `mvn package` da réplica falhou em 4 testes **herdados da E2-03**. Até
+aqui eu só tinha corrido os testes do líder.
+- **3 falhas:** os testes esperavam os formatos antigos. A Issue E2-04 (objetivo 2) mudou-os: o
+  `HB` leva a versão do manifesto e o `INVENTARIO` leva `<pedido>;<n>`. Os testes foram
+  atualizados para os formatos novos.
+- **1 erro:** `ReplicaIdentityTest.garantirPermissoesRestritas` verifica permissões POSIX, que
+  o Windows não tem. O teste passa a ser ignorado (`assumeTrue`) fora de sistemas POSIX, como a
+  própria `ReplicaIdentity`.
+
+Resultado com o Maven: líder **203/203**; réplica **27** testes (1 ignorado no Windows).

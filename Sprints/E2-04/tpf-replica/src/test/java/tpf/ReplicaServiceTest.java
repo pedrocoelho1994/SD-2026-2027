@@ -413,9 +413,10 @@ class ReplicaServiceTest {
 
         aguardarAutenticacao();
 
+        // E2-04: o HB leva a versão do manifesto guardado (0 = nenhum).
         String esperado =
                 "PUB;tpf-lider;HB;"
-                        + ID + ";0;" + QUOTA;
+                        + ID + ";0;" + QUOTA + ";0";
 
         assertEquals(
                 esperado,
@@ -440,8 +441,9 @@ class ReplicaServiceTest {
 
         exigirMensagem("SUB;tpf-ctl");
 
+        // E2-04: INVENTARIO;<replica>;<pedido>;<n>;<ids> ("-" = enviado espontaneamente)
         assertEquals(
-                "PUB;tpf-lider;INVENTARIO;" + ID + ";",
+                "PUB;tpf-lider;INVENTARIO;" + ID + ";" + Wire.PEDIDO_ESPONTANEO + ";0;",
                 exigirMensagem(
                         "PUB;tpf-lider;INVENTARIO;"));
     }
@@ -704,7 +706,7 @@ class ReplicaServiceTest {
 
         assertEquals(
                 "PUB;tpf-lider;INVENTARIO;"
-                        + ID + ";" + chunkId,
+                        + ID + ";" + Wire.PEDIDO_ESPONTANEO + ";1;" + chunkId,
                 exigirMensagem(
                         "PUB;tpf-lider;INVENTARIO;"));
 

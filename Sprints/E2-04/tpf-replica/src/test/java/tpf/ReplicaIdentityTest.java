@@ -85,6 +85,12 @@ class ReplicaIdentityTest {
     @Test
     void garantirPermissoesRestritas() throws Exception {
 
+        // E2-04: as permissões POSIX não existem no Windows (NTFS); o teste só faz sentido
+        // em Linux/macOS, como a própria ReplicaIdentity.
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix"),
+                "sistema de ficheiros sem permissoes POSIX");
+
         ReplicaIdentity identidade =
                 ReplicaIdentity.carregarOuCriar(
                         "r1", diretorioTemporario);

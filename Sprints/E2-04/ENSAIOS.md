@@ -151,6 +151,12 @@ jps -l                           # mostra o PID de cada réplica
 taskkill /F /PID <PID>
 ```
 
+Se o `jps` não estiver no PATH (só o `java` está), procurar o PID da réplica A assim:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='java.exe'" | Where-Object CommandLine -match 'tpf-replica.* A ws' | Select-Object ProcessId, CommandLine
+```
+
 Para medir o tempo de reparação, o instante da falha fica registado em `falhas.txt` no mesmo
 comando do `kill` (linha `<replica>;<instante>`, em UTC):
 
