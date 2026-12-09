@@ -1,0 +1,39 @@
+# VS Code - configurações privadas e token do bot
+.vscode/
+launch.json
+
+# Maven
+target/
+
+# Java
+*.class
+*.log
+
+# macOS
+.DS_Store
+
+# Chaves, segredos e dados locais do líder
+master.key
+*.key
+.env
+dados-lider/
+selados/
+registos.log
+
+# Sprint E2-03 - Dados locais das réplicas
+dados-*/
+*.pkcs8
+*.pem
+
+# Registo de réplicas e catálogo
+replicas.txt
+catalogo.txt
+
+# Ficheiros de eventos
+eventos-*.txt
+
+# Ficheiros temporários
+*.tmp# E2-04 - saída dos ensaios e ficheiros locais novos
+ensaios-saida/
+desafios.txt
+manifesto.bin
